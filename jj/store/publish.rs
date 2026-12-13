@@ -163,6 +163,11 @@ struct Batch {
 /// Orders the staged files and objects into publishes: files, then objects with every
 /// staged reference before its referrer, split by size. Always at least one publish.
 fn plan(shared: &Shared, staged: &Staged) -> Vec<Batch> {
+    split(shared, &staged.files, &staged.objects)
+}
+
+/// Orders files and objects into publishes as [`plan`] does.
+fn split(shared: &Shared, files: &[Manifest], objects: &[Key]) -> Vec<Batch> {
     let mut batches = vec![Batch::default()];
     let mut size = 0usize;
     let next = |batches: &mut Vec<Batch>, size: &mut usize, cost: usize| {
@@ -172,7 +177,7 @@ fn plan(shared: &Shared, staged: &Staged) -> Vec<Batch> {
         }
         *size += cost;
     };
-    for m in &staged.files {
+    for m in files {
         next(
             &mut batches,
             &mut size,
@@ -180,7 +185,7 @@ fn plan(shared: &Shared, staged: &Staged) -> Vec<Batch> {
         );
         batches.last_mut().unwrap().files.push(m.clone());
     }
-    for key in dependency_order(shared, &staged.objects) {
+    for key in dependency_order(shared, objects) {
         next(&mut batches, &mut size, 40);
         batches.last_mut().unwrap().objects.push(key);
     }
@@ -188,13 +193,12 @@ fn plan(shared: &Shared, staged: &Staged) -> Vec<Batch> {
 }
 
 /// `keys` with each one's references (among `keys`) before it: an iterative post-order,
-/// so a long commit chain cannot overflow the stack.
+/// so a long commit chain cannot overflow the stack. An object is read from the outbox, or from
+/// the cache when it is one a refused publish sends again.
 pub(crate) fn dependency_order(shared: &Shared, keys: &[Key]) -> Vec<Key> {
     let staged: HashSet<Key> = keys.iter().copied().collect();
     let deps = |k: Key| -> Vec<Key> {
-        shared
-            .outbox
-            .object(k)
+        local_object(shared, k)
             .map(|b| references(&b))
             .unwrap_or_default()
             .into_iter()
@@ -228,8 +232,21 @@ pub(crate) fn dependency_order(shared: &Shared, keys: &[Key]) -> Vec<Key> {
     order
 }
 
-/// Publishes one batch, retrying once if the server refuses it for references the client
-/// can re-send from its cache, and quarantining an operation it can never accept.
+/// An object's canonical bytes, staged or cached.
+fn local_object(shared: &Shared, key: Key) -> Option<Vec<u8>> {
+    shared
+        .outbox
+        .object(key)
+        .or_else(|| shared.cache.object(key))
+}
+
+/// Publishes one batch. The server refuses a publish that references what it lacks, naming it:
+/// what this client holds — staged, or cached — is sent with the batch again, until the server
+/// accepts it or names nothing more the client can send. The cache keeps what the server's
+/// garbage collection may since have swept (an object or a file nothing reached for 15 days,
+/// docs/scm.md, "Garbage collection and compaction"), and a file the cache holds is never staged
+/// again, so a publish can name such a file; and each resend reaches one level further down an
+/// old subgraph the sweep took. An operation the server can never accept is quarantined.
 async fn publish_batch(
     shared: &Arc<Shared>,
     batch: &Batch,
@@ -239,42 +256,59 @@ async fn publish_batch(
         old_ids: h.old.iter().map(|i| i.to_vec()).collect(),
         new_id: h.new.to_vec(),
     });
-    let first = client::while_frozen(|| {
-        publish_once(shared, &batch.objects, &batch.files, heads_wire.clone())
-    })
-    .await;
-    let missing = match first {
-        Ok(heads) => return Ok(heads),
-        Err(status) => match rejection(&status) {
-            Some(missing) => missing,
-            None => return Err(status.into()),
-        },
-    };
-    // Re-send what the server lacks from the cache, once. A chunk or file it lacks was
-    // swept by garbage collection during the exchange: the retry's exchange asks for it
-    // again, and the batch's files hold it.
-    let mut missing = missing;
-    let resendable: Vec<Key> = missing
+    let mut resend = Batch::default();
+    let mut sending: HashSet<Key> = batch
+        .objects
         .iter()
         .copied()
-        .filter(|k| shared.cache.object(*k).is_some())
+        .chain(batch.files.iter().map(|m| Key::new(Kind::File, m.id)))
         .collect();
-    let restage = missing
-        .iter()
-        .any(|k| matches!(k.kind, Kind::Chunk | Kind::File));
-    if !resendable.is_empty() || restage {
-        let mut objects = resendable;
-        objects.extend(batch.objects.iter().copied());
-        match publish_once(shared, &objects, &batch.files, heads_wire).await {
+    let mut asked_again = false;
+    let missing = loop {
+        let sent =
+            client::while_frozen(|| publish_with(shared, batch, &resend, heads_wire.clone())).await;
+        let missing = match sent {
             Ok(heads) => return Ok(heads),
             Err(status) => match rejection(&status) {
-                Some(still) => missing = still,
+                Some(missing) => missing,
                 None => return Err(status.into()),
             },
+        };
+        let mut added = false;
+        // A chunk, or something the publish sent, that the server lacks was swept by garbage
+        // collection during the exchange: the next exchange asks for it again.
+        let mut swept_meanwhile = false;
+        for &key in &missing {
+            if key.kind == Kind::Chunk || sending.contains(&key) {
+                swept_meanwhile = true;
+            } else if key.kind == Kind::File {
+                if let Some(m) = shared
+                    .outbox
+                    .file(&key.id)
+                    .or_else(|| shared.cache.file(&key.id))
+                {
+                    resend.files.push(m);
+                    sending.insert(key);
+                    added = true;
+                }
+            } else if local_object(shared, key).is_some() {
+                resend.objects.push(key);
+                sending.insert(key);
+                added = true;
+            }
         }
-    }
-    // Still refused. An operation whose parent operation was collected (a `jj op abandon`
-    // elsewhere) can never be published: quarantine it so it never blocks another command.
+        if added {
+            continue;
+        }
+        if swept_meanwhile && !asked_again {
+            asked_again = true;
+            continue;
+        }
+        break missing;
+    };
+    // Refused for what the client does not hold. An operation whose parent operation was
+    // collected (a `jj op abandon` elsewhere) can never be published: quarantine it so it never
+    // blocks another command.
     let lost: HashSet<Key> = missing.into_iter().collect();
     for key in batch.objects.iter().filter(|k| k.kind == Kind::Operation) {
         let refs = shared
@@ -304,6 +338,37 @@ async fn publish_batch(
         "the SCM lacks referenced objects the client cannot re-send: {}",
         named.join(", ")
     ))))
+}
+
+/// Publishes a batch with what a refused publish of it named and the client holds: in one
+/// publish when there is none, else the two together as [`plan`] splits them — files, then
+/// objects with each one's references before it — so a large old subgraph resent goes in as
+/// many publishes as it takes, the last moving the heads.
+async fn publish_with(
+    shared: &Arc<Shared>,
+    batch: &Batch,
+    resend: &Batch,
+    heads: Option<pb::OpHeadsUpdate>,
+) -> Result<Vec<Id>, Status> {
+    if resend.files.is_empty() && resend.objects.is_empty() {
+        return publish_once(shared, &batch.objects, &batch.files, heads).await;
+    }
+    let files: Vec<Manifest> = resend.files.iter().chain(&batch.files).cloned().collect();
+    let objects: Vec<Key> = resend
+        .objects
+        .iter()
+        .chain(&batch.objects)
+        .copied()
+        .collect();
+    let parts = split(shared, &files, &objects);
+    let last = parts.len() - 1;
+    let mut heads = heads;
+    let mut result = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let swap = if i == last { heads.take() } else { None };
+        result = publish_once(shared, &part.objects, &part.files, swap).await?;
+    }
+    Ok(result)
 }
 
 /// The references a FAILED_PRECONDITION publish names as missing, if it is a rejection.

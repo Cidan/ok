@@ -354,8 +354,14 @@ none do.
 - **The outbox** (`.jj/repo/store/outbox`) is written and fsynced before a write call returns,
   because the working-copy state can record a tree ID before the next publish. Entries leave the
   outbox only after the server acknowledges the `Publish` that carried them.
-  - A publish refused for missing references (`PublishRejection`) is retried once, with those
-    objects re-sent from the cache.
+  - When the server refuses a publish for missing references (`PublishRejection`), the client
+    retries the publish, sending ahead of the publish every missing reference staged in the outbox
+    or stored in the cache, until the server accepts the publish or names no missing reference
+    present in the outbox or the cache. The cache can retain objects and files that the server's
+    garbage collection swept after nothing reached them for 15 days, and the client never stages a
+    file already present in the cache; each retry sends one level deeper into an old subgraph
+    swept by garbage collection. A chunk or a re-sent object that the server refuses again was
+    swept during the exchange, and the next exchange requests that item once.
   - An operation that still can't be published — its parent operation was collected after a
     `jj op abandon` elsewhere — is moved to `.jj/repo/store/quarantine` with a warning. The client
     then reloads from the server's heads, so one bad entry never blocks later commands.

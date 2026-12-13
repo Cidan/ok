@@ -1003,6 +1003,32 @@ fn a_long_history_orders_oldest_first() {
     assert_eq!(order, keys);
 }
 
+// What a refused publish sends again is ordered as what is staged is, though only the cache holds
+// it: an old commit chain the server's garbage collection swept goes oldest first.
+#[test]
+fn cached_objects_order_oldest_first() {
+    let (_dir, shared) = repo();
+    let mut parent = ROOT_ID;
+    let mut keys = Vec::new();
+    let mut puts = crate::cache::Puts::default();
+    for _ in 0..50 {
+        let (k, b) = commit_object(&commit(
+            vec![parent],
+            vec![],
+            vec![ok_encoding::empty_tree_id()],
+        ));
+        puts.object(k, b);
+        keys.push(k);
+        parent = k.id;
+    }
+    shared.cache.put_all(&puts).unwrap();
+    assert!(shared.outbox.list().unwrap().is_empty());
+    keys.reverse();
+    let order = publish::dependency_order(&shared, &keys);
+    keys.reverse();
+    assert_eq!(order, keys);
+}
+
 #[test]
 fn rejections_name_the_missing_references() {
     let missing = pb::PublishRejection {

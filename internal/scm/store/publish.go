@@ -849,8 +849,13 @@ func (p *Publication) Commit(ctx context.Context, heads *OpHeadsUpdate) ([]encod
 			return nil, err
 		}
 	}
-	if err := p.checkSecrets(ctx); err != nil {
-		return nil, err
+	// A tree the secret check cannot read, neither sent nor stored, is one a new commit references
+	// and the repository lacks — a client sending again what a sweep took reaches an old commit
+	// before its tree. The transaction below names it in a Rejection, so the client sends it and
+	// the check runs on the publish that carries it; only a publish missing nothing fails for it.
+	unread := p.checkSecrets(ctx)
+	if unread != nil && !errors.Is(unread, ErrNotFound) {
+		return nil, unread
 	}
 
 	// Everything the new objects (and the heads update) reference must resolve: to an
@@ -970,6 +975,9 @@ func (p *Publication) Commit(ctx context.Context, heads *OpHeadsUpdate) ([]encod
 				rej.Missing = append(rej.Missing, m.objectRef())
 			}
 			return rej
+		}
+		if unread != nil {
+			return unread
 		}
 		var stored []ref
 		if len(p.packs) > 0 {

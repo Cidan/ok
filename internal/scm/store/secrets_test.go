@@ -162,6 +162,44 @@ func TestUploadSecretsOrdinaryFolder(t *testing.T) {
 	}
 }
 
+// A commit whose tree the repository lacks — a client sending again what a sweep took sends the
+// old commit before its tree — is refused naming the tree, though the secret check reads it first;
+// once the tree is stored, the check runs and refuses a value in it.
+func TestPublishNamesATreeItLacks(t *testing.T) {
+	ctx := context.Background()
+	e, _ := secretsEnv(t)
+	trees := newBuilder(t)
+	tree := trees.flat(withMainFiles(e, map[string]string{"secret/password": "hunter2\n"}))
+	b := newBuilder(t)
+	c := b.commit(tree, "a value under a tree not sent\n", e.head())
+	_, err := publish(ctx, e.s, e.repo, alice, b, nil)
+	var rej *Rejection
+	if !errors.As(err, &rej) || len(rej.Missing) != 1 || rej.Missing[0] != (ObjectRef{Kind: encoding.KindTree, ID: tree}) {
+		t.Fatalf("a commit whose tree is neither sent nor stored: %v, want a Rejection naming the tree", err)
+	}
+	if _, err := e.s.readCommit(ctx, e.repo, c); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the refused commit was stored: %v", err)
+	}
+	// The tree alone, as a checkpoint's is published: nothing commits to it, nothing to check.
+	mustPublish(t, e.s, e.repo, alice, trees, nil)
+	if _, err := publish(ctx, e.s, e.repo, alice, b, nil); !errors.Is(err, ErrPrecondition) || !strings.Contains(err.Error(), "secret/password: holds a value") {
+		t.Fatalf("the commit once its tree is stored: %v", err)
+	}
+	// A pointer is published once its tree is.
+	trees = newBuilder(t)
+	tree = trees.flat(withMainFiles(e, map[string]string{"secret/token": pointer(1)}))
+	b = newBuilder(t)
+	c = b.commit(tree, "a pointer\n", e.head())
+	if _, err := publish(ctx, e.s, e.repo, alice, b, nil); !errors.As(err, &rej) {
+		t.Fatalf("a pointer's commit before its tree: %v, want a Rejection", err)
+	}
+	mustPublish(t, e.s, e.repo, alice, trees, nil)
+	mustPublish(t, e.s, e.repo, alice, b, nil)
+	if _, err := e.s.readCommit(ctx, e.repo, c); err != nil {
+		t.Errorf("the pointer's commit: %v", err)
+	}
+}
+
 // A publish, and a checkpoint, carrying a value under //secret are refused in a repository that
 // keeps secrets, or in a tree whose settings start keeping them; a client that does not guard
 // secrets is refused there; elsewhere both pass.

@@ -585,6 +585,73 @@ async fn an_operation_that_can_never_publish_is_quarantined() {
     assert!(a.head().await.view().heads().contains(c.id()));
 }
 
+// What this machine's cache holds and the SCM does not — what its garbage collection swept, which
+// takes what nothing reached for 15 days though the cache kept it — is sent from the cache when a
+// publish references it. A file the cache holds is never staged again, and a commit on an old one
+// reaches the old commit, its tree, and that tree's files a level at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_scm_swept_is_sent_from_the_cache() {
+    let endpoint = endpoint();
+    let remote = new_repository(&endpoint, "swept").await;
+    let a = Machine::new(&endpoint, &remote).await;
+    let repo = a.head().await;
+    let small = noise(1000, 41);
+    let large = noise(600 << 10, 42);
+
+    // A commit, its trees, and its files in the cache and never on the SCM, as a sweep leaves
+    // them: staged, then retired unpublished.
+    let mut tx = repo.start_transaction();
+    let root = repo.store().root_commit();
+    let old = child(
+        &mut tx,
+        &root,
+        &[
+            ("dir/small", Content::File(&small)),
+            ("dir/large", Content::File(&large)),
+        ],
+        "old",
+    )
+    .await;
+    drop(tx);
+    let shared = ok_store::Shared::for_store_path(&a.repo_dir.join("store")).unwrap();
+    let staged = shared.outbox.list().unwrap();
+    assert_eq!(staged.files.len(), 2);
+    shared.outbox.retire(&staged, &shared.cache).unwrap();
+    assert!(shared.outbox.list().unwrap().is_empty());
+
+    // A change on it, with one of its files written again: only the new trees, the commit, and
+    // the operation are staged.
+    let mut tx = repo.start_transaction();
+    let new = child(
+        &mut tx,
+        &old,
+        &[
+            ("top", Content::File(b"new")),
+            ("again/small", Content::File(&small)),
+        ],
+        "new",
+    )
+    .await;
+    tx.commit("new").await.unwrap();
+    assert!(shared.outbox.list().unwrap().is_empty());
+
+    let b = Machine::new(&endpoint, &remote).await;
+    let on_b = b.head().await;
+    assert!(on_b.view().heads().contains(new.id()));
+    assert_eq!(
+        read(&on_b, new.id(), "again/small").await.as_deref(),
+        Some(&small[..])
+    );
+    assert_eq!(
+        read(&on_b, new.id(), "dir/large").await.as_deref(),
+        Some(&large[..])
+    );
+    assert_eq!(
+        read(&on_b, old.id(), "dir/small").await.as_deref(),
+        Some(&small[..])
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_commit_round_trips() {
     if !ok_testscm::available() {
