@@ -1036,9 +1036,12 @@ pub fn checkpoint_after_restart() {
 
     alice.crash_daemon();
     // The daemon serves its socket before it has mounted anything: the mount is back once its root
-    // answers, a lookup of the root alone.
+    // opens. An open is a request (FUSE_OPENDIR) only a live connection answers, where a stat of the
+    // dead mount the crash left can be answered from the kernel's cache of its root's attributes —
+    // and the write below then fails with ENOTCONN. It reads no more of the tree than a lookup of
+    // the root.
     let deadline = Instant::now() + Duration::from_secs(30);
-    while std::fs::metadata(alice.home.path().join("repo")).is_err() {
+    while std::fs::File::open(alice.home.path().join("repo")).is_err() {
         assert!(
             Instant::now() < deadline,
             "the mount did not come back:\n{}",
