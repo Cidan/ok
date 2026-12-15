@@ -93,7 +93,7 @@ impl WorkingCopyFactory for OkWorkingCopyFactory {
         settings: &UserSettings,
     ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
         let inner = LocalWorkingCopyFactory {}.init_working_copy(
-            store,
+            store.clone(),
             working_copy_path.clone(),
             state_path,
             operation_id,
@@ -102,6 +102,7 @@ impl WorkingCopyFactory for OkWorkingCopyFactory {
         )?;
         Ok(Box::new(OkWorkingCopy {
             inner,
+            store,
             root: working_copy_path,
         }))
     }
@@ -114,13 +115,14 @@ impl WorkingCopyFactory for OkWorkingCopyFactory {
         settings: &UserSettings,
     ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
         let inner = LocalWorkingCopyFactory {}.load_working_copy(
-            store,
+            store.clone(),
             working_copy_path.clone(),
             state_path,
             settings,
         )?;
         Ok(Box::new(OkWorkingCopy {
             inner,
+            store,
             root: working_copy_path,
         }))
     }
@@ -129,6 +131,7 @@ impl WorkingCopyFactory for OkWorkingCopyFactory {
 /// jj's local working copy, snapshotting with the working copy's `.ignore` files.
 pub struct OkWorkingCopy {
     inner: Box<dyn WorkingCopy>,
+    store: Arc<Store>,
     root: PathBuf,
 }
 
@@ -157,6 +160,7 @@ impl WorkingCopy for OkWorkingCopy {
     async fn start_mutation(&self) -> Result<Box<dyn LockedWorkingCopy>, WorkingCopyStateError> {
         Ok(Box::new(LockedOkWorkingCopy {
             inner: self.inner.start_mutation().await?,
+            store: self.store.clone(),
             root: self.root.clone(),
         }))
     }
@@ -165,6 +169,7 @@ impl WorkingCopy for OkWorkingCopy {
 /// ok's working copy, locked for a change.
 struct LockedOkWorkingCopy {
     inner: Box<dyn LockedWorkingCopy>,
+    store: Arc<Store>,
     root: PathBuf,
 }
 
@@ -230,7 +235,16 @@ impl LockedWorkingCopy for LockedOkWorkingCopy {
             force_tracking_matcher: options.force_tracking_matcher,
             max_new_file_size: options.max_new_file_size,
         };
-        self.inner.snapshot(&options).await
+        let res = self.inner.snapshot(&options).await?;
+        if let Some(b) = self.store.backend_impl::<ok_store::OkBackend>() {
+            b.shared().outbox.sync().map_err(|e| {
+                SnapshotError::WorkingCopyStateError(WorkingCopyStateError {
+                    message: "syncing the outbox".to_owned(),
+                    err: e.into(),
+                })
+            })?;
+        }
+        Ok(res)
     }
 
     async fn check_out(&mut self, commit: &Commit) -> Result<CheckoutStats, CheckoutError> {
@@ -265,9 +279,19 @@ impl LockedWorkingCopy for LockedOkWorkingCopy {
         self: Box<Self>,
         operation_id: OperationId,
     ) -> Result<Box<dyn WorkingCopy>, WorkingCopyStateError> {
+        if let Some(b) = self.store.backend_impl::<ok_store::OkBackend>() {
+            b.shared()
+                .outbox
+                .sync()
+                .map_err(|e| WorkingCopyStateError {
+                    message: "syncing the outbox".to_owned(),
+                    err: e.into(),
+                })?;
+        }
         let inner = self.inner.finish(operation_id).await?;
         Ok(Box::new(OkWorkingCopy {
             inner,
+            store: self.store,
             root: self.root,
         }))
     }

@@ -60,6 +60,12 @@ pub use ok_proto::ok::scm::v1 as pb;
 /// The name every ok store is registered under and recorded as in `.jj/repo/*/type`.
 pub const NAME: &str = "ok";
 
+/// Computes the canonical symlink object ID for `target` without touching the store.
+pub fn symlink_id(target: &str) -> jj_lib::backend::SymlinkId {
+    let bytes = ok_encoding::encode_symlink(target);
+    jj_lib::backend::SymlinkId::new(ok_encoding::hash(&bytes).to_vec())
+}
+
 /// A repository on the SCM, as `jj clone` and `jj create` need it.
 #[derive(Clone, Debug)]
 pub struct Repository {

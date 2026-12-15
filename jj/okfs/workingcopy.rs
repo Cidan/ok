@@ -722,6 +722,11 @@ impl LockedWorkingCopy for LockedOkfsWorkingCopy {
             sparse: &sparse,
         };
         let snap = crate::snapshot::snapshot(&view, &self.store, &self.tree, &t).await?;
+        if let Some(b) = self.store.backend_impl::<ok_store::OkBackend>() {
+            b.shared().outbox.sync().map_err(|e| {
+                SnapshotError::WorkingCopyStateError(state_err("syncing the outbox", e))
+            })?;
+        }
         // The daemon records it, and keeps it as a checkpoint.
         self.record(&snap.tree, snap.tree.tree_ids() != self.tree.tree_ids())
             .map_err(SnapshotError::WorkingCopyStateError)?;
@@ -805,6 +810,12 @@ impl LockedWorkingCopy for LockedOkfsWorkingCopy {
             .iter()
             .map(|p| p.as_internal_file_string().to_owned())
             .collect();
+        if let Some(b) = self.store.backend_impl::<ok_store::OkBackend>() {
+            b.shared()
+                .outbox
+                .sync()
+                .map_err(|e| state_err("syncing the outbox", e))?;
+        }
         st.write(&self.state_path)?;
         Ok(Box::new(OkfsWorkingCopy {
             workspace_name: WorkspaceNameBuf::from(st.workspace_name.clone()),

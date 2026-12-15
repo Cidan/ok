@@ -798,3 +798,239 @@ fn a_presentation_shows_put_files_and_no_jj() {
     assert_eq!(fx.names(&mut m, ""), ["b.txt"]);
     assert_eq!(fx.read(&mut m, "b.txt").unwrap(), b"b\n");
 }
+
+// Checking out a commit whose tree matches what was snapshotted (e.g. `jj sync` after a CL lands
+// or `jj new`) drops verified matching overlay files, symlinks, and redundant whiteouts, demotes
+// clean directories back to Content::Derived (including across WAL reload), and preserves files
+// with post-snapshot writes or restrictive permissions.
+#[test]
+fn reconcile_demotes_clean_overlay_trees() {
+    use jj_lib::backend::Tree as BackendTree;
+    use jj_lib::backend::TreeValue;
+    use jj_lib::repo_path::RepoPathComponent;
+    use jj_lib::repo_path::RepoPathComponentBuf;
+
+    let mut fx = Fixture::new();
+    let base = fx.tree(vec![
+        (
+            "docs",
+            Entry::Dir(vec![
+                ("keep.md", Entry::File(b"keep\n")),
+                ("drop.md", Entry::File(b"drop\n")),
+            ]),
+        ),
+        (
+            "src",
+            Entry::Dir(vec![(
+                "deep",
+                Entry::Dir(vec![("c.rs", Entry::File(b"old\n"))]),
+            )]),
+        ),
+    ]);
+    let (mut m, _) = fx.model(&base);
+
+    let src_ino = fx.at(&mut m, "src").unwrap();
+    let deep_ino = fx.at(&mut m, "src/deep").unwrap();
+    let docs_ino = fx.at(&mut m, "docs").unwrap();
+    m.lookup_count(src_ino).unwrap();
+    m.lookup_count(deep_ino).unwrap();
+    m.lookup_count(docs_ino).unwrap();
+
+    fx.run(&mut m, |m| m.unlink(docs_ino, name("drop.md")))
+        .unwrap();
+    fx.write(&mut m, "src/deep/c.rs", b"updated\n");
+    let pkg_ino = fx
+        .run(&mut m, |m| {
+            m.create(ROOT, name("pkg"), Kind::Dir, 0o755, b"")
+        })
+        .unwrap();
+    let sub_ino = fx
+        .run(&mut m, |m| {
+            m.create(pkg_ino, name("sub"), Kind::Dir, 0o755, b"")
+        })
+        .unwrap();
+    fx.write(&mut m, "pkg/sub/file.txt", b"hello\n");
+    fx.run(&mut m, |m| {
+        m.create(sub_ino, name("sym"), Kind::Symlink, 0o777, b"file.txt")
+    })
+    .unwrap();
+    fx.run(&mut m, |m| {
+        m.create(sub_ino, name("sym_hash"), Kind::Symlink, 0o777, b"file.txt")
+    })
+    .unwrap();
+    m.forget(sub_ino, 1);
+    m.forget(pkg_ino, 1);
+
+    let keep_dir = fx
+        .run(&mut m, |m| {
+            m.create(ROOT, name("keep"), Kind::Dir, 0o755, b"")
+        })
+        .unwrap();
+    let sec_ino = fx
+        .run(&mut m, |m| {
+            m.create(keep_dir, name("secret"), Kind::File, 0o600, b"")
+        })
+        .unwrap();
+    fx.run(&mut m, |m| m.write(sec_ino, 0, b"sec\n")).unwrap();
+    let dirty_dir = fx
+        .run(&mut m, |m| {
+            m.create(ROOT, name("dirty"), Kind::Dir, 0o755, b"")
+        })
+        .unwrap();
+    let dirty_ino = fx
+        .run(&mut m, |m| {
+            m.create(dirty_dir, name("f"), Kind::File, 0o644, b"")
+        })
+        .unwrap();
+    fx.run(&mut m, |m| m.write(dirty_ino, 0, b"v1\n")).unwrap();
+
+    let committed = fx.tree(vec![
+        (
+            "docs",
+            Entry::Dir(vec![("keep.md", Entry::File(b"keep\n"))]),
+        ),
+        (
+            "src",
+            Entry::Dir(vec![(
+                "deep",
+                Entry::Dir(vec![("c.rs", Entry::File(b"updated\n"))]),
+            )]),
+        ),
+        (
+            "pkg",
+            Entry::Dir(vec![(
+                "sub",
+                Entry::Dir(vec![
+                    ("file.txt", Entry::File(b"hello\n")),
+                    ("sym", Entry::Link("file.txt")),
+                ]),
+            )]),
+        ),
+        ("keep", Entry::Dir(vec![("secret", Entry::File(b"sec\n"))])),
+        ("dirty", Entry::Dir(vec![("f", Entry::File(b"v1\n"))])),
+    ]);
+    let child_tree = |parent: &TreeId, n: &str| -> TreeId {
+        match fx.trees[parent].value(RepoPathComponent::new(n).unwrap()) {
+            Some(TreeValue::Tree(id)) => id.clone(),
+            other => panic!("expected tree at {n}, got {other:?}"),
+        }
+    };
+    let src_id = child_tree(&committed, "src");
+    let deep_id = child_tree(&src_id, "deep");
+    let pkg_id = child_tree(&committed, "pkg");
+    let sub_id = child_tree(&pkg_id, "sub");
+    let keep_id = child_tree(&committed, "keep");
+    let dirty_id = child_tree(&committed, "dirty");
+
+    {
+        let real_sid = ok_store::symlink_id("file.txt");
+        fx.symlinks.insert(real_sid.clone(), b"file.txt".to_vec());
+        let mut entries: Vec<(RepoPathComponentBuf, TreeValue)> = fx.trees[&sub_id]
+            .entries()
+            .map(|e| (e.name().to_owned(), e.value().clone()))
+            .collect();
+        entries.push((
+            RepoPathComponentBuf::new("sym_hash").unwrap(),
+            TreeValue::Symlink(real_sid),
+        ));
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        fx.trees.insert(
+            sub_id.clone(),
+            std::sync::Arc::new(BackendTree::from_sorted_entries(entries)),
+        );
+    }
+
+    let child_file = |parent: &TreeId, n: &str| -> jj_lib::backend::FileId {
+        match fx.trees[parent].value(RepoPathComponent::new(n).unwrap()) {
+            Some(TreeValue::File { id, .. }) => id.clone(),
+            other => panic!("expected file at {n}, got {other:?}"),
+        }
+    };
+    let remember_entry = |m: &mut Model, dir: &str, fname: &str, tree: &TreeId| {
+        let listing = fx.run(m, |m| m.list_dir(&path(dir))).unwrap();
+        let e = listing
+            .entries
+            .iter()
+            .find(|e| e.name == fname.as_bytes())
+            .unwrap();
+        m.remember(e.ino, e.version, child_file(tree, fname));
+    };
+    remember_entry(&mut m, "src/deep", "c.rs", &deep_id);
+    remember_entry(&mut m, "pkg/sub", "file.txt", &sub_id);
+    remember_entry(&mut m, "keep", "secret", &keep_id);
+    remember_entry(&mut m, "dirty", "f", &dirty_id);
+    if let Some(TreeValue::Symlink(sid)) =
+        fx.trees[&sub_id].value(RepoPathComponent::new("sym").unwrap())
+    {
+        m.cache.symlinks.insert(sid.clone(), b"file.txt".to_vec());
+    }
+
+    fx.run(&mut m, |m| m.write(dirty_ino, 0, b"v2-uncommitted\n"))
+        .unwrap();
+
+    let (skipped, _) = checkout(&fx, &mut m, &committed, &committed);
+    assert!(skipped.is_empty());
+
+    for p in ["docs", "src", "src/deep", "pkg", "pkg/sub"] {
+        let listing = fx.run(&mut m, |m| m.list_dir(&path(p))).unwrap();
+        assert!(
+            !listing.materialized,
+            "{p} should be demoted out of overlay"
+        );
+        assert!(
+            listing.entries.is_empty(),
+            "{p} should have no overlay slots"
+        );
+    }
+    assert_eq!(fx.at(&mut m, "src"), Some(src_ino));
+    assert_eq!(fx.at(&mut m, "src/deep"), Some(deep_ino));
+    assert_eq!(fx.at(&mut m, "docs"), Some(docs_ino));
+    assert_ne!(fx.at(&mut m, "pkg"), Some(pkg_ino));
+    assert_eq!(fx.read(&mut m, "src/deep/c.rs").unwrap(), b"updated\n");
+    assert_eq!(fx.read(&mut m, "pkg/sub/file.txt").unwrap(), b"hello\n");
+    let sym = fx.at(&mut m, "pkg/sub/sym").unwrap();
+    assert_eq!(fx.run(&mut m, |m| m.readlink(sym)).unwrap(), b"file.txt");
+    let sym_hash = fx.at(&mut m, "pkg/sub/sym_hash").unwrap();
+    assert_eq!(
+        fx.run(&mut m, |m| m.readlink(sym_hash)).unwrap(),
+        b"file.txt"
+    );
+
+    assert!(
+        fx.run(&mut m, |m| m.list_dir(&path("keep")))
+            .unwrap()
+            .materialized
+    );
+    assert_eq!(
+        fx.run(&mut m, |m| m.attr(sec_ino)).unwrap().mode & 0o777,
+        0o600
+    );
+    assert!(
+        fx.run(&mut m, |m| m.list_dir(&path("dirty")))
+            .unwrap()
+            .materialized
+    );
+    assert_eq!(fx.read(&mut m, "dirty/f").unwrap(), b"v2-uncommitted\n");
+
+    let overlay = m.overlay_path(0).parent().unwrap().to_owned();
+    let mut m2 = Model::load(
+        m.records(),
+        overlay,
+        b"/state/jj".to_vec(),
+        Box::new(MemLog::default()),
+        crate::model::now,
+        true,
+    )
+    .unwrap();
+    assert!(
+        !fx.run(&mut m2, |m| m.list_dir(&path("pkg/sub")))
+            .unwrap()
+            .materialized
+    );
+    assert!(
+        !fx.run(&mut m2, |m| m.list_dir(&path("src/deep")))
+            .unwrap()
+            .materialized
+    );
+    assert_eq!(fx.read(&mut m2, "dirty/f").unwrap(), b"v2-uncommitted\n");
+}

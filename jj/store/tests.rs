@@ -668,6 +668,39 @@ fn the_outbox_is_a_log_that_survives_crashes_and_carries_the_old_one_over() {
     assert_eq!(cache.whole(&m.id), Some(raw));
 }
 
+#[test]
+fn stage_file_with_and_sync_reopen_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let ob = dir.path().join("outbox");
+    let a = crate::outbox::Outbox::open(ob.clone(), dir.path().join("q")).unwrap();
+    let raw = noise(300, 11);
+    let cid = chunk_id(&raw);
+    let m = Manifest {
+        id: crate::cache::file_id(&raw),
+        size: raw.len() as u64,
+        chunks: vec![(cid, raw.len() as u32)],
+        path_hint: "single.bin".into(),
+    };
+    a.stage_file_with(&[(cid, raw.as_slice())], &m).unwrap();
+    // Staged tree is unsynced until sync() or a durable commit/op append.
+    let tree_bytes =
+        ok_encoding::encode_tree(&jj_lib::backend::Tree::from_sorted_entries(Vec::new())).unwrap();
+    let tree_key = Key::new(Kind::Tree, ok_encoding::hash(&tree_bytes));
+    a.stage_object(tree_key, &tree_bytes).unwrap();
+    // Re-staging the same file is a no-op.
+    a.stage_file_with(&[(cid, raw.as_slice())], &m).unwrap();
+    a.sync().unwrap();
+
+    // Fresh handle sees all entries after sync.
+    let b = crate::outbox::Outbox::open(ob, dir.path().join("q")).unwrap();
+    assert_eq!(b.chunk(&cid), Some(raw));
+    assert_eq!(b.file(&m.id), Some(m.clone()));
+    assert_eq!(b.object(tree_key), Some(tree_bytes));
+    let staged = b.list().unwrap();
+    assert_eq!(staged.files, vec![m]);
+    assert_eq!(staged.objects, vec![tree_key]);
+}
+
 // An older jj may still write the old outbox while a newer one carries it over: only what was
 // carried is removed, a file in progress is left alone, and what the older one writes later is
 // carried by the next open.

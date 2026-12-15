@@ -223,11 +223,16 @@ impl Outbox {
     /// Reads entries appended since this process last read; a log replaced since is read anew.
     /// Stops at an entry that is not whole: another process may be writing it.
     fn read_on(&self, st: &mut State) -> io::Result<()> {
+        let _ = self.read_on_len(st)?;
+        Ok(())
+    }
+
+    fn read_on_len(&self, st: &mut State) -> io::Result<u64> {
         let meta = match fs::metadata(self.log_path()) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 *st = State::default();
-                return Ok(());
+                return Ok(0);
             }
             Err(e) => return Err(e),
         };
@@ -246,7 +251,7 @@ impl Outbox {
         }
         let len = meta.len();
         if len <= st.read {
-            return Ok(());
+            return Ok(len);
         }
         let file = st.file.as_ref().unwrap();
         let mut buf = vec![0; (len - st.read) as usize];
@@ -270,6 +275,15 @@ impl Outbox {
                 st.dead_bytes += u64::from(r.data_len);
             }
         }
+        Ok(len)
+    }
+
+    /// Cuts off an entry left torn at the end by a crash. Under the write lock, so no one is
+    /// writing it.
+    fn cut_torn_tail_len(&self, st: &mut State, len: u64) -> io::Result<()> {
+        if len > st.read {
+            st.file.as_ref().unwrap().set_len(st.read)?;
+        }
         Ok(())
     }
 
@@ -277,10 +291,7 @@ impl Outbox {
     /// writing it.
     fn cut_torn_tail(&self, st: &mut State) -> io::Result<()> {
         let len = fs::metadata(self.log_path())?.len();
-        if len > st.read {
-            st.file.as_ref().unwrap().set_len(st.read)?;
-        }
-        Ok(())
+        self.cut_torn_tail_len(st, len)
     }
 
     /// Appends entries, synced if `durable`. Skips an entry already live; a tombstone always goes.
@@ -288,24 +299,49 @@ impl Outbox {
         let _w = self.write_lock()?;
         let mut st = self.state.lock().unwrap();
         self.ensure_log(&mut st)?;
-        self.read_on(&mut st)?;
-        self.cut_torn_tail(&mut st)?;
+        let len = self.read_on_len(&mut st)?;
+        self.cut_torn_tail_len(&mut st, len)?;
+        let start = st.read;
         let mut buf = Vec::new();
+        let mut added: Vec<(u8, u8, Id, u64, u32)> = Vec::with_capacity(entries.len());
+        let mut batch_seen: HashSet<(u8, Id)> = HashSet::new();
         for (kind, flags, key, data) in entries {
-            if flags & TOMBSTONE == 0 && st.live.contains_key(&(*kind, *key)) {
+            let k = (*kind, *key);
+            if flags & TOMBSTONE == 0 && (st.live.contains_key(&k) || !batch_seen.insert(k)) {
                 continue;
             }
-            buf.extend_from_slice(&encode(*kind, *flags, key, data));
-        }
-        if buf.is_empty() {
-            return Ok(());
+            let encoded = encode(*kind, *flags, key, data);
+            let entry_end = start + buf.len() as u64 + encoded.len() as u64;
+            let data_at = entry_end - 8 - data.len() as u64;
+            buf.extend_from_slice(&encoded);
+            added.push((*kind, *flags, *key, data_at, data.len() as u32));
         }
         let file = st.file.as_ref().unwrap();
-        file.write_all_at(&buf, st.read)?;
+        if !buf.is_empty() {
+            file.write_all_at(&buf, start)?;
+        }
         if durable {
             file.sync_data()?;
         }
-        self.read_on(&mut st)
+        if !buf.is_empty() {
+            st.read = start + buf.len() as u64;
+            for (kind, flags, key, data_at, data_len) in added {
+                let k = (kind, key);
+                if flags & TOMBSTONE != 0 {
+                    if let Some((_, l)) = st.live.remove(&k) {
+                        st.live_bytes -= u64::from(l);
+                        st.dead_bytes += u64::from(l);
+                    }
+                } else if let std::collections::hash_map::Entry::Vacant(e) = st.live.entry(k) {
+                    e.insert((data_at, data_len));
+                    st.order.push(k);
+                    st.live_bytes += u64::from(data_len);
+                } else {
+                    st.dead_bytes += u64::from(data_len);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Carries over an outbox of a file per entry: each entry that checks is appended and the log
@@ -401,17 +437,18 @@ impl Outbox {
     }
 
     pub fn stage_object(&self, key: Key, canonical: &[u8]) -> io::Result<()> {
-        self.append(&[(key.kind as u8, 0, key.id, canonical)], true)
+        let durable = !matches!(key.kind, Kind::Tree | Kind::Symlink | Kind::Chunk);
+        self.append(&[(key.kind as u8, 0, key.id, canonical)], durable)
     }
 
-    /// Stages a chunk. It is synced by `sync_chunks`, once for all of a file's chunks, before
-    /// the file's manifest is staged.
+    /// Stages a chunk without syncing. The next durable append (commit, view, operation, or
+    /// `sync()`) makes it durable together with its manifest.
     pub fn stage_chunk(&self, id: &Id, raw: &[u8]) -> io::Result<()> {
         self.append(&[(CHUNK, 0, *id, raw)], false)
     }
 
-    /// Makes every staged chunk durable.
-    pub fn sync_chunks(&self) -> io::Result<()> {
+    /// Makes every staged entry in the outbox log durable on disk.
+    pub fn sync(&self) -> io::Result<()> {
         let st = self.state.lock().unwrap();
         match &st.file {
             Some(f) => f.sync_data(),
@@ -419,9 +456,14 @@ impl Outbox {
         }
     }
 
-    /// Stages a file's manifest; its chunks must already be staged.
+    /// Makes every staged chunk durable.
+    pub fn sync_chunks(&self) -> io::Result<()> {
+        self.sync()
+    }
+
+    /// Stages a file's manifest unsynced; its chunks must already be staged.
     pub fn stage_file(&self, m: &Manifest) -> io::Result<()> {
-        self.append(&[(MANIFEST, 0, m.id, &m.encode())], true)
+        self.append(&[(MANIFEST, 0, m.id, &m.encode())], false)
     }
 
     /// Stages a file's chunks and then its manifest in one append, unsynced: the log is read in

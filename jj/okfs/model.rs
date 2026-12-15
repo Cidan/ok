@@ -2626,7 +2626,7 @@ impl Model {
             );
             match slot {
                 Slot::Whiteout => {
-                    if nv.is_some() && rv != nv {
+                    if nv.is_none() || rv != nv {
                         self.drop_slot(dir, &name, None, stale);
                     }
                 }
@@ -2641,8 +2641,10 @@ impl Model {
                         skipped,
                         stale,
                     )?;
-                    let new_dir = matches!(nv, Some(Value::Tree(_)));
-                    if new_dir {
+                    if let Some(Value::Tree(new_terms)) = nv {
+                        if self.can_demote_dir(c) {
+                            self.demote_dir(dir, &name, c, new_terms.clone(), t, stale)?;
+                        }
                         continue;
                     }
                     if self.list(c)?.is_empty() {
@@ -2656,7 +2658,7 @@ impl Model {
                 Slot::Node(c) => {
                     let tracked = rv.is_some_and(|v| !matches!(v, Value::Tree(_)));
                     if tracked {
-                        if rv != nv {
+                        if rv != nv || self.node_matches_value(c, nv) {
                             self.drop_slot(dir, &name, Some(c), stale);
                         }
                     } else if nv.is_some() {
@@ -2665,6 +2667,136 @@ impl Model {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Reports whether non-directory overlay inode `ino` is indistinguishable from `nv` in the
+    /// new base tree (no extra links, open handles, custom xattrs, conflicts, redirects, or
+    /// restrictive permissions, and matching verified content).
+    fn node_matches_value(&self, ino: Ino, nv: Option<&Value>) -> bool {
+        let (Some(i), Some(nv)) = (self.inodes.get(&ino), nv) else {
+            return false;
+        };
+        if !i.extra.is_empty()
+            || i.open > 0
+            || i.checkout_conflict
+            || i.redirect
+            || !i.meta.xattrs.is_empty()
+        {
+            return false;
+        }
+        match (i.kind, &i.content, nv) {
+            (
+                Kind::File,
+                Content::Fixed(Value::File {
+                    id: fid,
+                    executable: fexec,
+                    ..
+                }),
+                Value::File { id, executable, .. },
+            ) => fid == id && fexec == executable,
+            (Kind::File, Content::Materialized, Value::File { id, executable, .. }) => {
+                let standard_mode = if *executable {
+                    matches!(i.meta.mode, 0o755 | 0o775)
+                } else {
+                    matches!(i.meta.mode, 0o644 | 0o664)
+                };
+                standard_mode
+                    && i.file_id
+                        .as_ref()
+                        .is_some_and(|(v, fid)| *v == i.version && fid == id)
+            }
+            (Kind::Symlink, Content::Fixed(Value::Symlink(fsid)), Value::Symlink(sid)) => {
+                fsid == sid
+            }
+            (Kind::Symlink, Content::Materialized, Value::Symlink(sid)) => {
+                if let Some(target) = self.cache.symlinks.get(sid) {
+                    target == &i.target
+                } else {
+                    std::str::from_utf8(&i.target)
+                        .ok()
+                        .is_some_and(|t| ok_store::symlink_id(t) == *sid)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Reports whether overlay directory `ino` has no remaining overlay slots or custom metadata
+    /// and can return to `Content::Derived` over the new base tree.
+    fn can_demote_dir(&self, ino: Ino) -> bool {
+        if ino == ROOT {
+            return false;
+        }
+        let Some(i) = self.inodes.get(&ino) else {
+            return false;
+        };
+        i.kind == Kind::Dir
+            && matches!(i.content, Content::Materialized)
+            && i.extra.is_empty()
+            && !i.checkout_conflict
+            && !i.redirect
+            && i.meta.xattrs.is_empty()
+            && matches!(i.meta.mode, 0o755 | 0o775)
+            && i.dir
+                .as_ref()
+                .and_then(|d| d.overlay.as_ref())
+                .is_some_and(|ov| ov.under == Under::Base && ov.slots.is_empty())
+    }
+
+    /// Returns a clean overlay directory `c` under `dir` back to `Content::Derived`, dropping it
+    /// entirely when unreferenced or keeping its inode in `dir`'s derived children cache when live.
+    fn demote_dir(
+        &mut self,
+        dir: Ino,
+        name: &OsStr,
+        c: Ino,
+        new_terms: Terms,
+        t: Time,
+        stale: &mut Vec<Stale>,
+    ) -> R<()> {
+        let keep_inode = {
+            let i = self.inode(c)?;
+            i.nlookup > 0 || i.open > 0 || i.dir.as_ref().is_some_and(|d| !d.children.is_empty())
+        };
+        if !keep_inode {
+            self.drop_slot(dir, name, Some(c), stale);
+            return Ok(());
+        }
+        if let Some(old) = self
+            .inodes
+            .get(&dir)
+            .and_then(|p| p.dir.as_ref())
+            .and_then(|d| d.children.get(name).copied())
+            && old != c
+        {
+            self.detach_derived(old);
+        }
+        {
+            let d = self.inodes.get_mut(&dir).unwrap().dir.as_mut().unwrap();
+            d.overlay.as_mut().unwrap().slots.remove(name);
+            d.children.insert(name.to_owned(), c);
+        }
+        let _ = self.log.record(&pb::Record {
+            record: Some(pb::record::Record::Unwhiteout(pb::Unwhiteout {
+                dir,
+                name: os_bytes(name),
+            })),
+        });
+        let epoch = self.epoch;
+        {
+            let i = self.inode_mut(c)?;
+            i.content = Content::Derived;
+            i.derived = Some((epoch, Value::Tree(new_terms)));
+            i.dir.as_mut().unwrap().overlay = None;
+            i.meta.mode = 0o755;
+            i.meta.mtime = t;
+            i.meta.ctime = t;
+        }
+        self.dirty.insert(c);
+        stale.push(Stale::Inode(dir));
+        stale.push(Stale::Entry(dir, name.to_owned()));
+        stale.push(Stale::Inode(c));
         Ok(())
     }
 
