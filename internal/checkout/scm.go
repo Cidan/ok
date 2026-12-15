@@ -20,10 +20,12 @@ type scm struct {
 	// The repositories' dictionaries read so far, as decoders, by repository and ID.
 	mu    sync.Mutex
 	dicts map[dictKey]*zstd.Decoder
-	// layers are the checkout layers read so far, and full the trees whose checkouts they hold
-	// whole (layers.go).
+	// layers are the checkout layers read so far, full tracks the trees whose checkouts are
+	// cached whole, and trees and chunks cache large trees omitted from checkout layers (layers.go).
 	layers layerCache
 	full   holding
+	trees  byteCache
+	chunks byteCache
 }
 
 type dictKey struct {
@@ -33,7 +35,12 @@ type dictKey struct {
 
 // SCM returns a Source over the SCM's Store service.
 func SCM(store scmpb.StoreClient) Source {
-	return &scm{store: store, dicts: map[dictKey]*zstd.Decoder{}}
+	return &scm{
+		store:  store,
+		dicts:  map[dictKey]*zstd.Decoder{},
+		trees:  byteCache{budget: largeTreesBudget},
+		chunks: byteCache{budget: largeChunksBudget},
+	}
 }
 
 // dictionary is a decoder holding a dictionary of the repository's, read from the SCM once.

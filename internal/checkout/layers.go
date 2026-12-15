@@ -19,12 +19,72 @@ import (
 )
 
 // A commit's leaves come from its checkout (docs/scm.md, "Checkouts"): the SCM sends the layers
-// this source does not hold — after a commit's first, usually one small one — and they are walked
+// this source does not retain — after a commit's first, usually one small one — and they are walked
 // here, so listing a commit costs one request of what changed rather than its whole tree, and the
-// files planning reads, which layers hold, need no request at all.
+// files planning reads, which layers include, need no request at all. Large trees omitted from
+// checkout layers are fetched through ReadObjects (large_trees_as_chunks) and ReadFiles, caching
+// both their chunks and assembled bodies so later versions read only changed chunks.
 
-// layersBudget bounds the decoded layers a source keeps: a monorepo's checkout is tens of MiB.
-const layersBudget = 1 << 30
+const (
+	// layersBudget bounds the decoded layers a source caches: a monorepo's checkout is tens of MiB.
+	layersBudget = 1 << 30
+	// largeTreesBudget and largeChunksBudget bound assembled large tree bodies and their chunks.
+	largeTreesBudget  = 256 << 20
+	largeChunksBudget = 256 << 20
+	// largeTreeRangeBatch caps FileRange entries per ReadFiles request when fetching missing chunks.
+	largeTreeRangeBatch = 1000
+)
+
+// byteCache is a bounded LRU cache of immutable byte slices keyed by repository and ID, newest last.
+type byteCache struct {
+	mu     sync.Mutex
+	budget int
+	items  map[int64]map[ID][]byte
+	order  []repoLayer
+	bytes  int
+}
+
+func (c *byteCache) get(repo int64, id ID) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	b, ok := c.items[repo][id]
+	if ok {
+		if i := slices.Index(c.order, repoLayer{repo, id}); i >= 0 {
+			c.order = append(slices.Delete(c.order, i, i+1), repoLayer{repo, id})
+		}
+	}
+	return b, ok
+}
+
+func (c *byteCache) put(repo int64, id ID, b []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.items == nil {
+		c.items = map[int64]map[ID][]byte{}
+	}
+	if c.items[repo] == nil {
+		c.items[repo] = map[ID][]byte{}
+	}
+	if _, ok := c.items[repo][id]; ok {
+		if i := slices.Index(c.order, repoLayer{repo, id}); i >= 0 {
+			c.order = append(slices.Delete(c.order, i, i+1), repoLayer{repo, id})
+		}
+		return
+	}
+	budget := c.budget
+	if budget <= 0 {
+		budget = largeTreesBudget
+	}
+	c.items[repo][id] = b
+	c.order = append(c.order, repoLayer{repo, id})
+	c.bytes += len(b) + 64
+	for c.bytes > budget && len(c.order) > 1 {
+		old := c.order[0]
+		c.order = c.order[1:]
+		c.bytes -= len(c.items[old.repo][old.id]) + 64
+		delete(c.items[old.repo], old.id)
+	}
+}
 
 // decodedLayer is a layer's records, by kind and ID.
 type decodedLayer struct {
@@ -289,27 +349,168 @@ func (s *scm) find(repo int64, co *checkoutOf, kind encoding.Kind, id ID) ([]byt
 	return nil, false
 }
 
-// treeOf is a tree the held layers hold, with its entries' sizes where its sizes record is held
-// too; ok is false for a tree none holds.
-func (s *scm) treeOf(repo int64, co *checkoutOf, id ID) (t *encoding.Tree, sizes []uint64, ok bool, err error) {
+// treeOf returns a tree from the cached layers or large-tree cache, along with its entries' sizes
+// when a sizes record is present; for a large tree omitted from its checkout layer (whose sizes
+// record is present), treeOf fetches the tree through ReadObjects (large_trees_as_chunks) and
+// ReadFiles. ok is false when no cached layer contains the tree or its sizes.
+func (s *scm) treeOf(ctx context.Context, repo int64, co *checkoutOf, id ID) (t *encoding.Tree, sizes []uint64, ok bool, err error) {
 	if encoding.ID(id) == encoding.EmptyTreeID {
 		return &encoding.Tree{}, nil, true, nil
 	}
+	sizesBody, hasSizes := s.find(repo, co, encoding.KindTreeSizes, id)
 	body, ok := s.find(repo, co, encoding.KindTree, id)
 	if !ok {
-		return nil, nil, false, nil
+		body, ok = s.trees.get(repo, id)
+		if !ok && hasSizes && s.store != nil {
+			body, err = s.readLargeTree(ctx, repo, id)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			s.trees.put(repo, id, body)
+			ok = true
+		}
+		if !ok {
+			return nil, nil, false, nil
+		}
 	}
 	o, err := encoding.Decode(append([]byte{byte(encoding.KindTree)}, body...))
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("tree %x: %w", id[:], err)
 	}
 	t = o.(*encoding.Tree)
-	if b, ok := s.find(repo, co, encoding.KindTreeSizes, id); ok {
-		if ts, err := encoding.DecodeTreeSizes(b); err == nil && len(ts.Sizes) == len(t.Entries) {
+	if hasSizes {
+		if ts, err := encoding.DecodeTreeSizes(sizesBody); err == nil && len(ts.Sizes) == len(t.Entries) {
 			sizes = ts.Sizes
 		}
 	}
 	return t, sizes, true, nil
+}
+
+// readLargeTree reads a large tree omitted from checkout layers through ReadObjects
+// (large_trees_as_chunks) and ReadFiles for any chunks absent from s.chunks, verifies every chunk
+// and the assembled tree ID, and returns the canonical tree body (without the leading kind byte).
+func (s *scm) readLargeTree(ctx context.Context, repo int64, id ID) ([]byte, error) {
+	stream, err := s.store.ReadObjects(ctx, &scmpb.ReadObjectsRequest{
+		RepositoryId:       repo,
+		Refs:               []*scmpb.ObjectRef{{Kind: scmpb.ObjectKind_OBJECT_KIND_TREE, Id: id[:]}},
+		LargeTreesAsChunks: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading large tree %x: %w", id[:], interrupted(err))
+	}
+	var obj *scmpb.EncodedObject
+	for {
+		res, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading large tree %x: %w", id[:], interrupted(err))
+		}
+		if res.GetNotFound() != nil {
+			return nil, fmt.Errorf("reading large tree %x: the SCM does not have it", id[:])
+		}
+		if o := res.GetObject(); o != nil {
+			obj = o
+		}
+	}
+	if obj == nil || obj.GetKind() != scmpb.ObjectKind_OBJECT_KIND_TREE || !bytes.Equal(obj.GetId(), id[:]) {
+		return nil, fmt.Errorf("reading large tree %x: the SCM sent no tree", id[:])
+	}
+	if len(obj.GetChunks()) == 0 {
+		body := obj.GetBody()
+		h := encoding.NewHasher(encoding.KindTree)
+		h.Write(body)
+		if h.Sum() != encoding.ID(id) {
+			return nil, fmt.Errorf("reading large tree %x: body does not hash to its ID", id[:])
+		}
+		return body, nil
+	}
+	chunks := make([]ID, 0, len(obj.GetChunks()))
+	have := make(map[ID][]byte, len(obj.GetChunks()))
+	requested := make(map[ID]bool)
+	var ranges []*scmpb.FileRange
+	var offset uint64
+	for _, c := range obj.GetChunks() {
+		if len(c.GetId()) != len(ID{}) {
+			return nil, fmt.Errorf("reading large tree %x: a chunk ID is not 32 bytes", id[:])
+		}
+		length := uint64(c.GetLength())
+		if length == 0 {
+			return nil, fmt.Errorf("reading large tree %x: chunk %x has zero length", id[:], c.GetId())
+		}
+		var cid ID
+		copy(cid[:], c.GetId())
+		chunks = append(chunks, cid)
+		if _, ok := have[cid]; !ok {
+			if b, ok := s.chunks.get(repo, cid); ok {
+				have[cid] = b
+			} else if !requested[cid] {
+				requested[cid] = true
+				if n := len(ranges); n > 0 && ranges[n-1].Offset+ranges[n-1].Length == offset {
+					ranges[n-1].Length += length
+				} else {
+					ranges = append(ranges, &scmpb.FileRange{FileId: id[:], Offset: offset, Length: length})
+				}
+			}
+		}
+		offset += length
+	}
+	if offset != obj.GetSize() {
+		return nil, fmt.Errorf("reading large tree %x: its chunks are %d bytes, not its %d", id[:], offset, obj.GetSize())
+	}
+	for start := 0; start < len(ranges); start += largeTreeRangeBatch {
+		batch := ranges[start:min(start+largeTreeRangeBatch, len(ranges))]
+		fStream, err := s.store.ReadFiles(ctx, &scmpb.ReadFilesRequest{
+			RepositoryId: repo,
+			Files:        batch,
+			Stored:       true,
+			Dictionaries: true,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("reading large tree %x's chunks: %w", id[:], interrupted(err))
+		}
+		for {
+			frame, err := fStream.Recv()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("reading large tree %x's chunks: %w", id[:], interrupted(err))
+			}
+			if frame.GetNotFound() {
+				return nil, fmt.Errorf("reading large tree %x's chunks: the SCM does not have it", id[:])
+			}
+			if len(frame.GetChunkId()) != len(ID{}) {
+				continue
+			}
+			raw, err := chunkData(frame, func(dictID uint32) (*zstd.Decoder, error) { return s.dictionary(ctx, repo, dictID) })
+			if err != nil {
+				return nil, fmt.Errorf("reading large tree %x's chunks: %w", id[:], err)
+			}
+			var cid ID
+			copy(cid[:], frame.GetChunkId())
+			have[cid] = raw
+			s.chunks.put(repo, cid, raw)
+		}
+	}
+	body := make([]byte, 0, obj.GetSize())
+	for _, cid := range chunks {
+		data, ok := have[cid]
+		if !ok {
+			return nil, fmt.Errorf("reading large tree %x: chunk %x came neither from the cache nor the SCM", id[:], cid[:])
+		}
+		body = append(body, data...)
+	}
+	if uint64(len(body)) != obj.GetSize() {
+		return nil, fmt.Errorf("reading large tree %x: joined %d bytes, not its %d", id[:], len(body), obj.GetSize())
+	}
+	h := encoding.NewHasher(encoding.KindTree)
+	h.Write(body)
+	if h.Sum() != encoding.ID(id) {
+		return nil, fmt.Errorf("reading large tree %x: chunks do not join to it", id[:])
+	}
+	return body, nil
 }
 
 // leaf is an entry's leaf as an Entry at p: a file or a symlink (whose target a held layer holds).
@@ -332,9 +533,9 @@ func (s *scm) leaf(repo int64, co *checkoutOf, p string, v encoding.TreeValue, s
 	return Entry{}, fmt.Errorf("%s is a %d", p, v.Kind)
 }
 
-// walk calls each for every leaf under a tree the held layers hold, in path order.
-func (s *scm) walk(repo int64, co *checkoutOf, id ID, dir string, each func(Entry) error) error {
-	t, sizes, ok, err := s.treeOf(repo, co, id)
+// walk calls each for every leaf under a tree, in path order.
+func (s *scm) walk(ctx context.Context, repo int64, co *checkoutOf, id ID, dir string, each func(Entry) error) error {
+	t, sizes, ok, err := s.treeOf(ctx, repo, co, id)
 	if err != nil {
 		return err
 	}
@@ -344,7 +545,7 @@ func (s *scm) walk(repo int64, co *checkoutOf, id ID, dir string, each func(Entr
 	for i, e := range t.Entries {
 		p := joinPath(dir, e.Name)
 		if e.Value.Kind == encoding.TreeValueTree {
-			if err := s.walk(repo, co, ID(e.Value.ID), p, each); err != nil {
+			if err := s.walk(ctx, repo, co, ID(e.Value.ID), p, each); err != nil {
 				return err
 			}
 			continue
@@ -378,7 +579,7 @@ func (s *scm) Entries(ctx context.Context, repo int64, commit []byte) ([]Entry, 
 		return nil, err
 	}
 	var out []Entry
-	if err := s.walk(repo, co, co.tree, "", func(e Entry) error { out = append(out, e); return nil }); err != nil {
+	if err := s.walk(ctx, repo, co, co.tree, "", func(e Entry) error { out = append(out, e); return nil }); err != nil {
 		return nil, fmt.Errorf("listing the commit: %w", err)
 	}
 	return out, nil
@@ -401,7 +602,7 @@ func (s *scm) Changes(ctx context.Context, repo int64, from ID, commit []byte) (
 	}
 	if from != (ID{}) {
 		var out []Change
-		err := s.diff(repo, co, from, co.tree, "", func(c Change) { out = append(out, c) })
+		err := s.diff(ctx, repo, co, from, co.tree, "", func(c Change) { out = append(out, c) })
 		switch {
 		case err == nil:
 			return co.tree, out, false, nil
@@ -410,7 +611,7 @@ func (s *scm) Changes(ctx context.Context, repo int64, from ID, commit []byte) (
 		}
 	}
 	var out []Change
-	if err := s.walk(repo, co, co.tree, "", func(e Entry) error { out = append(out, Change{Path: e.Path, New: &e}); return nil }); err != nil {
+	if err := s.walk(ctx, repo, co, co.tree, "", func(e Entry) error { out = append(out, Change{Path: e.Path, New: &e}); return nil }); err != nil {
 		return ID{}, nil, false, fmt.Errorf("listing the commit: %w", err)
 	}
 	return co.tree, out, true, nil
@@ -418,18 +619,18 @@ func (s *scm) Changes(ctx context.Context, repo int64, from ID, commit []byte) (
 
 // diff calls each for every leaf that differs between two trees at dir: a leaf old has and new
 // does not (New nil), and a leaf new has that old has not, or has other.
-func (s *scm) diff(repo int64, co *checkoutOf, old, new ID, dir string, each func(Change)) error {
+func (s *scm) diff(ctx context.Context, repo int64, co *checkoutOf, old, new ID, dir string, each func(Change)) error {
 	if old == new {
 		return nil
 	}
-	ot, _, ok, err := s.treeOf(repo, co, old)
+	ot, _, ok, err := s.treeOf(ctx, repo, co, old)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return errNoTree
 	}
-	nt, sizes, ok, err := s.treeOf(repo, co, new)
+	nt, sizes, ok, err := s.treeOf(ctx, repo, co, new)
 	if err != nil {
 		return err
 	}
@@ -438,14 +639,14 @@ func (s *scm) diff(repo int64, co *checkoutOf, old, new ID, dir string, each fun
 	}
 	gone := func(v encoding.TreeValue, p string) error {
 		if v.Kind == encoding.TreeValueTree {
-			return s.walkAll(repo, co, ID(v.ID), p, func(p string) { each(Change{Path: p}) })
+			return s.walkAll(ctx, repo, co, ID(v.ID), p, func(p string) { each(Change{Path: p}) })
 		}
 		each(Change{Path: p})
 		return nil
 	}
 	added := func(v encoding.TreeValue, p string, size uint64) error {
 		if v.Kind == encoding.TreeValueTree {
-			return s.walk(repo, co, ID(v.ID), p, func(e Entry) error { each(Change{Path: e.Path, New: &e}); return nil })
+			return s.walk(ctx, repo, co, ID(v.ID), p, func(e Entry) error { each(Change{Path: e.Path, New: &e}); return nil })
 		}
 		l, err := s.leaf(repo, co, p, v, size)
 		if err != nil {
@@ -479,7 +680,7 @@ func (s *scm) diff(repo int64, co *checkoutOf, old, new ID, dir string, each fun
 			}
 			switch {
 			case o.Kind == encoding.TreeValueTree && n.Kind == encoding.TreeValueTree:
-				if err := s.diff(repo, co, ID(o.ID), ID(n.ID), p, each); err != nil {
+				if err := s.diff(ctx, repo, co, ID(o.ID), ID(n.ID), p, each); err != nil {
 					return err
 				}
 			case o.Kind == n.Kind && o.ID == n.ID && o.Executable == n.Executable:
@@ -504,9 +705,9 @@ func (s *scm) diff(repo int64, co *checkoutOf, old, new ID, dir string, each fun
 	return nil
 }
 
-// walkAll calls each with the path of every leaf under a tree the held layers hold.
-func (s *scm) walkAll(repo int64, co *checkoutOf, id ID, dir string, each func(string)) error {
-	t, _, ok, err := s.treeOf(repo, co, id)
+// walkAll calls each with the path of every leaf under a tree.
+func (s *scm) walkAll(ctx context.Context, repo int64, co *checkoutOf, id ID, dir string, each func(string)) error {
+	t, _, ok, err := s.treeOf(ctx, repo, co, id)
 	if err != nil {
 		return err
 	}
@@ -516,7 +717,7 @@ func (s *scm) walkAll(repo int64, co *checkoutOf, id ID, dir string, each func(s
 	for _, e := range t.Entries {
 		p := joinPath(dir, e.Name)
 		if e.Value.Kind == encoding.TreeValueTree {
-			if err := s.walkAll(repo, co, ID(e.Value.ID), p, each); err != nil {
+			if err := s.walkAll(ctx, repo, co, ID(e.Value.ID), p, each); err != nil {
 				return err
 			}
 			continue
