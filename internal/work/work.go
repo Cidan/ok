@@ -270,17 +270,29 @@ func (r *Runner) job(ctx context.Context, jobs Jobs, l bus.Leased) {
 		r.held(ctx, jobs, l, key, mark, token, p)
 		return
 	case !t.Due && !t.Later.IsZero():
-		// Its mark falls due later. The mark's own job came early, by the bus's clock, and looks again
-		// then. An older mark's job ends: the mark has its own, and kept going it would look again every
-		// period for good, multiplying with every mark of work that books its own next time.
-		if r.let(ctx, key, holder) {
+		// Its mark falls due later. Release atomically checks whether an immediate mark arrived (or
+		// the later mark fell due) since Take; when again is true, this lease stays active and falls
+		// through to Do instead of risking an orphaned mark between Let and Ack. Otherwise the mark's
+		// own job looks again when due, while an older mark's job acknowledges itself to prevent job
+		// multiplication.
+		bg, done := context.WithTimeout(context.WithoutCancel(ctx), r.TTL)
+		again, err := r.Store.Release(bg, r.Kind, key, holder)
+		if err != nil {
+			r.Log.Warn("work: releasing", "kind", r.Kind, "key", key, "err", err)
+			done()
+			return
+		}
+		if !again {
+			r.letGo(bg, key)
 			if sameMark(mark, t.Later) {
 				r.laterFor(ctx, jobs, l, key, token, t.Later)
 			} else {
 				r.ack(ctx, l)
 			}
+			done()
+			return
 		}
-		return
+		done()
 	case !t.Due:
 		// Nothing due: the mark was done, or its transaction did not commit — or one made since the
 		// take, whose job found the work held under this one.
@@ -361,10 +373,17 @@ func (r *Runner) letGo(ctx context.Context, key int64) {
 func (r *Runner) held(ctx context.Context, jobs Jobs, l bus.Leased, key int64, mark time.Time, token string, p Peeked) {
 	_, under, ok := strings.Cut(p.Holder, jobHolder)
 	switch {
-	case ok && under != token:
-		// Its holder's release sees this job's mark, and its own job brings the work back should it
-		// die.
+	case ok && under != token && mark.IsZero():
+		// Its holder's release sees an immediate mark, and its own job brings the work back should
+		// it die.
 		r.ack(ctx, l)
+	case ok && under != token:
+		// A mark due later cannot be left to the holder's release: if the mark is still in the
+		// future when the holder releases (or clocks disagree), Release leaves the mark behind for
+		// this job and acknowledges the holder's job. Look again once the mark is due or the holder
+		// has had a moment to finish.
+		delay := max(time.Until(mark), 0) + time.Second
+		r.later(ctx, jobs, l, key, mark, token, delay, nil)
 	default:
 		// A claim, which brings nothing back should it die; or this job's own holder, its lease not
 		// lapsed yet: looked at again once it may have.

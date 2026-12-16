@@ -28,7 +28,8 @@ type store struct {
 	failAt   atomic.Int32             // MarkAts to fail, as a bus going away fails their jobs
 	failPeek atomic.Int32             // Peeks to fail, as a database going away fails them
 	// beforeLet, when set, runs as a Let begins; inLet once its job is enqueued, before it lets go.
-	beforeLet, inLet atomic.Pointer[func()]
+	// beforeRelease, when set, runs as a Release begins.
+	beforeLet, inLet, beforeRelease atomic.Pointer[func()]
 }
 
 type row struct {
@@ -151,6 +152,9 @@ func (s *store) Renew(_ context.Context, _ string, key int64, holder string, ttl
 }
 
 func (s *store) Release(_ context.Context, _ string, key int64, holder string) (bool, error) {
+	if f := s.beforeRelease.Load(); f != nil {
+		(*f)()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.row(key)
@@ -924,4 +928,85 @@ func TestAMarksOwnJobLooksAgainAfterAFailedLook(t *testing.T) {
 	if time.Now().Before(due) {
 		t.Error("the work was done before it was due")
 	}
+}
+
+// A delayed mark's job arriving while another job holds the row must not acknowledge itself:
+// when the holder finishes before the mark falls due, Release clears the lease and leaves the
+// future mark behind for the delayed job to run.
+func TestDelayedMarkArrivingWhileHeld(t *testing.T) {
+	ctx := context.Background()
+	s, d := newStore(), newDoer()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	run(t, &work.Runner{Kind: "q", Store: s, TTL: time.Minute, Workers: 2, Holder: "a", Do: d.do("a", func(ctx context.Context, key int64) error {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return nil
+	})})
+	time.Sleep(200 * time.Millisecond)
+
+	if err := s.Mark(ctx, "q", 1); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	due := time.Now().Add(400 * time.Millisecond)
+	s.markOld(1, due)
+	before := s.looks.Load()
+	if err := s.jobs.Queue.Enqueue(ctx, work.JobOfMark(s.jobs, "q", 1, due)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "delayed mark job peeked while held", func() bool { return s.looks.Load() > before })
+	close(release)
+
+	eventually(t, "delayed mark executed when due", func() bool { return d.count(1) == 2 })
+	if time.Now().Before(due) {
+		t.Error("delayed mark executed before it was due")
+	}
+	eventually(t, "work left clean and free", func() bool { r := s.state(1); return !r.dirty && r.holder == "" })
+}
+
+// An immediate mark arriving while an older job holds the row in the not-due-later branch is
+// observed atomically by Release (again == true) and executed without dropping the mark.
+func TestImmediateMarkDuringNotDueLater(t *testing.T) {
+	ctx := context.Background()
+	s, d := newStore(), newDoer()
+	run(t, &work.Runner{Kind: "q", Store: s, TTL: time.Minute, Workers: 2, Holder: "a", Do: d.do("a", nil)})
+	time.Sleep(200 * time.Millisecond)
+
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	var once sync.Once
+	fn := func() {
+		once.Do(func() {
+			s.beforeRelease.Store(nil)
+			close(entered)
+			<-proceed
+		})
+	}
+	s.beforeRelease.Store(&fn)
+
+	due := time.Now().Add(time.Hour)
+	s.markOld(1, due)
+	if err := s.jobs.Enqueue(ctx, work.Mark{Kind: "q", Key: 1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("older job never reached Release")
+	}
+
+	before := s.looks.Load()
+	if err := s.Mark(ctx, "q", 1); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "immediate mark job peeked while held", func() bool { return s.looks.Load() > before })
+	close(proceed)
+
+	eventually(t, "immediate mark executed via Release", func() bool { return d.count(1) == 1 })
+	eventually(t, "work left clean and free", func() bool { r := s.state(1); return !r.dirty && r.holder == "" })
 }
