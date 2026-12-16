@@ -591,6 +591,9 @@ async fn an_operation_that_can_never_publish_is_quarantined() {
 // reaches the old commit, its tree, and that tree's files a level at a time.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_scm_swept_is_sent_from_the_cache() {
+    if !ok_testscm::available() {
+        return;
+    }
     let endpoint = endpoint();
     let remote = new_repository(&endpoint, "swept").await;
     let a = Machine::new(&endpoint, &remote).await;

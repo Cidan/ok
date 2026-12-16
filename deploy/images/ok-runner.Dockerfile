@@ -34,9 +34,9 @@ ADD --checksum=sha256:4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21b
     https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static /tmp/ch-amd64
 ADD --checksum=sha256:e8a6d9786ea678e739f1a386682846e93742dcb9c7b6e3e0c62e3bda6cff0ef3 \
     https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static-aarch64 /tmp/ch-arm64
-ADD --checksum=sha256:40f5ac32a703528a850dd2cedb3de5cb5bfc383c5abbff1424a135d7a85bec35 \
+ADD --checksum=sha256:8a7d22f6b5638b15b512679e2d44e67fa3e929b8cd0ad8ef510cc118a65b1c94 \
     https://github.com/cloud-hypervisor/linux/releases/download/ch-release-v7.2.8-20261009/bzImage-x86_64 /tmp/kernel-amd64
-ADD --checksum=sha256:8f8f3d5a983809f87a4e1e9a13053a3361fda47ef04e09c771a41c5e037cb6c2 \
+ADD --checksum=sha256:04ecc5b92bb62049053cf5815078bb00eaf9b79dc6593c225caf91051681f75c \
     https://github.com/cloud-hypervisor/linux/releases/download/ch-release-v7.2.8-20261009/Image-arm64 /tmp/kernel-arm64
 RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
  && install -m 0755 "/tmp/bazelisk-${arch}" /usr/local/bin/bazelisk && ln -s bazelisk /usr/local/bin/bazel && rm /tmp/bazelisk-* \
