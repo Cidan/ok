@@ -714,6 +714,11 @@ func (s *Store) Retiring(ctx context.Context) ([]*Deployment, error) {
 	return s.b.RetiringDeployments(ctx)
 }
 
+// Superseded reports whether a newer deployment of the same deploy is running or succeeded.
+func (s *Store) Superseded(ctx context.Context, repo int64, deploy string, id int64) (bool, error) {
+	return s.b.DeploymentSuperseded(ctx, repo, deploy, id)
+}
+
 // PlanStatuses are the statuses of a plan's deployments, by wave.
 func (s *Store) PlanStatuses(ctx context.Context, plan int64) (map[int][]Status, error) {
 	return s.b.PlanStatuses(ctx, plan)

@@ -565,6 +565,20 @@ func (x queries) RetiringDeployments(ctx context.Context) ([]*store.Deployment, 
 		map[string]any{"succeeded": int64(store.Succeeded)})
 }
 
+func (x queries) DeploymentSuperseded(ctx context.Context, repo int64, deploy string, id int64) (bool, error) {
+	var newer int64
+	var ok bool
+	err := x.Read(func(r spannerdata.Reader) error {
+		var err error
+		ok, err = spannerdata.First(ctx, r, `SELECT d.deployment_id FROM deployment d, (SELECT created_at FROM deployment WHERE deployment_id = @id) ref
+			WHERE d.repository_id = @repo AND d.deploy = @deploy AND d.status IN (@running, @succeeded)
+				AND (d.created_at > ref.created_at OR (d.created_at = ref.created_at AND d.deployment_id > @id))
+			LIMIT 1`, map[string]any{"repo": repo, "deploy": deploy, "id": id, "running": int64(store.Running), "succeeded": int64(store.Succeeded)}, &newer)
+		return err
+	})
+	return ok, err
+}
+
 func (x queries) CoveringDeployments(ctx context.Context, repo, seq int64) ([]*store.Deployment, error) {
 	return x.load(ctx, `WHERE repository_id = @repo AND from_seq < @seq AND to_seq >= @seq ORDER BY created_at DESC, deployment_id DESC`,
 		map[string]any{"repo": repo, "seq": seq})

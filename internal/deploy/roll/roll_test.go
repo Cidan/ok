@@ -203,6 +203,39 @@ func TestRollSelf(t *testing.T) {
 	}
 }
 
+func TestRollSelfStaleRetireSkipped(t *testing.T) {
+	c := newCluster(t, deployment("ok-deploy", 1, "reg/deploy@sha256:v1"))
+	r := &Roller{Kube: c.Kube, Timing: DefaultTiming}
+	tgt1 := target("ok-deploy", "reg/deploy@sha256:v2")
+	tgt1.Self = true
+	var s1 State
+	for !s1.Done() {
+		if err := r.Step(context.Background(), tgt1, &s1, c.Now); err != nil {
+			t.Fatal(err)
+		}
+		c.Advance(5 * time.Second)
+	}
+	stale := s1
+	if err := r.Retire(context.Background(), tgt1, &s1); err != nil {
+		t.Fatal(err)
+	}
+	tgt2 := target("ok-deploy", "reg/deploy@sha256:v3")
+	tgt2.Self = true
+	var s2 State
+	if err := r.Step(context.Background(), tgt2, &s2, c.Now); err != nil {
+		t.Fatal(err)
+	}
+	if c.replicas("ok-deploy") != 1 {
+		t.Fatalf("expected blue at 1 replica for v3, got %d", c.replicas("ok-deploy"))
+	}
+	if err := r.Retire(context.Background(), tgt1, &stale); err != nil {
+		t.Fatal(err)
+	}
+	if stale.Retire || c.replicas("ok-deploy") != 1 {
+		t.Fatalf("stale Retire should clear Retire without scaling blue: state=%+v blue=%d", stale, c.replicas("ok-deploy"))
+	}
+}
+
 // A StatefulSet rolls in place: its highest pod first, then the rest; a failure restores the
 // previous images.
 func TestRollStatefulSet(t *testing.T) {

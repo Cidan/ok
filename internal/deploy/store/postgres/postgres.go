@@ -505,6 +505,16 @@ func (x queries) RetiringDeployments(ctx context.Context) ([]*store.Deployment, 
 		WHERE self AND status = $1 AND (roll->>'retire')::boolean ORDER BY created_at, id`, store.Succeeded)
 }
 
+func (x queries) DeploymentSuperseded(ctx context.Context, repo int64, deploy string, id int64) (bool, error) {
+	var exists bool
+	err := x.q.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM deployment
+		WHERE repository_id = $1 AND deploy = $2 AND status IN ($4, $5)
+			AND (created_at, id) > (SELECT created_at, id FROM deployment WHERE id = $3)
+	)`, repo, deploy, id, store.Running, store.Succeeded).Scan(&exists)
+	return exists, err
+}
+
 func (x queries) CoveringDeployments(ctx context.Context, repo, seq int64) ([]*store.Deployment, error) {
 	return x.load(ctx, `SELECT `+deploymentColumns+` FROM deployment
 		WHERE repository_id = $1 AND from_seq < $2 AND to_seq >= $2 ORDER BY created_at DESC, id DESC`, repo, seq)

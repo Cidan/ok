@@ -128,6 +128,8 @@ type Ops interface {
 	// RetiringDeployments are the self deployments that succeeded whose roll says the old copy is
 	// still to retire (its JSON's "retire"), oldest first.
 	RetiringDeployments(ctx context.Context) ([]*Deployment, error)
+	// DeploymentSuperseded reports whether a newer deployment of the same deploy is running or succeeded.
+	DeploymentSuperseded(ctx context.Context, repo int64, deploy string, id int64) (bool, error)
 	// CoveringDeployments are a repository's deployments whose range covers seq, newest first.
 	CoveringDeployments(ctx context.Context, repo, seq int64) ([]*Deployment, error)
 	// LatestDeployments are a repository's newest deployments, newest first.

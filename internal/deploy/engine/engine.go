@@ -535,6 +535,15 @@ func (e *Engine) retireLocked(ctx context.Context, id int64) error {
 	if err != nil || !st.Retire {
 		return err
 	}
+	superseded, err := e.cfg.Store.Superseded(held, d.Repository, d.Deploy, d.ID)
+	if err != nil {
+		return err
+	}
+	if superseded {
+		st.Retire = false
+		st.Events = append(st.Events, fmt.Sprintf("skipping retirement of the %s copy: superseded by a newer deployment", st.Live))
+		return e.saveRoll(context.WithoutCancel(held), d, &st)
+	}
 	return e.retire(held, d, &st)
 }
 
@@ -986,16 +995,17 @@ func loadRoll(d *store.Deployment) (roll.State, error) {
 }
 
 func (e *Engine) saveRoll(ctx context.Context, d *store.Deployment, st *roll.State) error {
-	if said := st.TakeEvents(); len(said) > 0 {
-		if err := e.cfg.Store.Log(ctx, d.ID, said...); err != nil {
-			return err
-		}
-	}
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	return e.cfg.Store.SetRoll(ctx, d.ID, data)
+	if err := e.cfg.Store.SetRoll(ctx, d.ID, data); err != nil {
+		return err
+	}
+	if said := st.TakeEvents(); len(said) > 0 {
+		return e.cfg.Store.Log(ctx, d.ID, said...)
+	}
+	return nil
 }
 
 // roll steps the deployment's roll, and ends the deployment when the roll is over.
@@ -1056,7 +1066,7 @@ func (e *Engine) retire(ctx context.Context, d *store.Deployment, st *roll.State
 	if err := roller.Retire(ctx, e.target(d), st); err != nil {
 		return err
 	}
-	return e.saveRoll(ctx, d, st)
+	return e.saveRoll(context.WithoutCancel(ctx), d, st)
 }
 
 // ─── Halt ───

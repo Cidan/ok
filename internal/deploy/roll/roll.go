@@ -97,7 +97,8 @@ type State struct {
 	// and a multi-replica roll's full stage has scaled the live copy to 0.
 	LiveDown bool `json:"live_down,omitempty"`
 	// Previous are a StatefulSet's images before the roll, by container, which a rollback
-	// restores.
+	// restores, or a self-deployment's live-copy images before the roll, so a stale Retire
+	// never scales down a copy already running a newer release.
 	Previous map[string]string `json:"previous,omitempty"`
 	// Seen are the stage's pods seen Ready.
 	Seen []string `json:"seen,omitempty"`
@@ -241,6 +242,14 @@ func (r *Roller) prepareDeployment(ctx context.Context, t Target, s *State, now 
 		s.logf("deployment %s/%s already runs the images (its %s copy)", t.Namespace, t.Name, live)
 		return nil
 	}
+	if t.Self {
+		s.Previous = map[string]string{}
+		for _, c := range liveDep.Spec.Template.Spec.Containers {
+			if _, ok := t.Images[c.Name]; ok {
+				s.Previous[c.Name] = c.Image
+			}
+		}
+	}
 	if err := r.readyCopy(ctx, t, s.New, blue, green); err != nil {
 		return err
 	}
@@ -328,22 +337,30 @@ func withImages(cs []corev1.Container, images map[string]string) []corev1.Contai
 }
 
 func (r *Roller) scale(ctx context.Context, t Target, color string, n int32) error {
+	_, err := r.scaleIf(ctx, t, color, n, nil)
+	return err
+}
+
+func (r *Roller) scaleIf(ctx context.Context, t Target, color string, n int32, wantImages map[string]string) (bool, error) {
 	api := r.Kube.AppsV1().Deployments(t.Namespace)
 	name := r.copyName(t, color)
 	for {
 		d, err := api.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return err
+			return false, err
+		}
+		if len(wantImages) > 0 && !runs(d.Spec.Template, wantImages) {
+			return false, nil
 		}
 		if d.Spec.Replicas != nil && *d.Spec.Replicas == n {
-			return nil
+			return true, nil
 		}
 		d.Spec.Replicas = &n
 		_, err = api.Update(ctx, d, metav1.UpdateOptions{})
 		if apierrors.IsConflict(err) {
 			continue
 		}
-		return err
+		return err == nil, err
 	}
 }
 
@@ -487,11 +504,16 @@ func (r *Roller) Retire(ctx context.Context, t Target, s *State) error {
 	if !s.Retire {
 		return nil
 	}
-	if err := r.scale(ctx, t, s.Live, 0); err != nil {
+	scaled, err := r.scaleIf(ctx, t, s.Live, 0, s.Previous)
+	if err != nil {
 		return err
 	}
 	s.Retire = false
-	s.logf("the %s copy, the deployer that drove the roll, goes to 0", s.Live)
+	if scaled {
+		s.logf("the %s copy, the deployer that drove the roll, goes to 0", s.Live)
+	} else {
+		s.logf("the %s copy now runs different images; skipping retirement", s.Live)
+	}
 	return nil
 }
 
