@@ -1,6 +1,7 @@
 package review
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -88,7 +89,9 @@ func (s *Service) plan(ctx context.Context, cl db.ChangeList, c *scmpb.ChangeLis
 // the current patchset's pre of the top of what is submitted passed — pre runs at a stack's top,
 // over every CL of it (docs/automation.md, "pre"). With start, a top whose pre never ran has it
 // started.
-func (s *Service) check(ctx context.Context, repo *scmpb.Repository, l *landing, principal string, head []byte, start bool) error {
+// When known is non-nil with a non-nil Status and a Head matching head, check reuses known for the
+// top changelist (the final element of l.items) instead of calling Evaluate again.
+func (s *Service) check(ctx context.Context, repo *scmpb.Repository, l *landing, principal string, head []byte, start bool, known *Evaluation) error {
 	for i, cl := range l.items {
 		if cl.Status == db.StatusDraft {
 			if len(l.items) == 1 {
@@ -114,9 +117,13 @@ func (s *Service) check(ctx context.Context, repo *scmpb.Repository, l *landing,
 			}
 			return refuse("Only CL %d's author or a repository admin can submit it", cl.Number)
 		}
-		ev, err := s.Evaluate(ctx, cl, l.scms[i], head)
-		if err != nil {
-			return err
+		ev := known
+		if i != len(l.items)-1 || ev == nil || ev.Status == nil || !bytes.Equal(ev.Head, head) {
+			var err error
+			ev, err = s.Evaluate(ctx, cl, l.scms[i], head)
+			if err != nil {
+				return err
+			}
 		}
 		if reason := ev.Status.BlockedReason(); reason != "" {
 			return refuseFor(l, cl, reason)
@@ -148,7 +155,8 @@ func (l *landing) request(repo int64, principal string, head []byte, dryRun bool
 // Blocked reports why principal can't submit a CL (or, with stack, its stack) right now,
 // or "" when they can: the same gates Submit runs, with a dry run for the landing, so
 // the Submit button's tooltip never disagrees with Submit.
-func (s *Service) Blocked(ctx context.Context, repo *scmpb.Repository, cl db.ChangeList, c *scmpb.ChangeList, principal string, stack bool) (string, error) {
+// When ev is non-nil, Blocked reuses ev for cl when ev.Head matches repo.GetHead().
+func (s *Service) Blocked(ctx context.Context, repo *scmpb.Repository, cl db.ChangeList, c *scmpb.ChangeList, principal string, stack bool, ev *Evaluation) (string, error) {
 	blocked := func(err error) (string, error) {
 		if IsUserError(err) {
 			return err.Error(), nil
@@ -160,7 +168,7 @@ func (s *Service) Blocked(ctx context.Context, repo *scmpb.Repository, cl db.Cha
 		return blocked(err)
 	}
 	head := repo.GetHead()
-	if err := s.check(ctx, repo, l, principal, head, false); err != nil {
+	if err := s.check(ctx, repo, l, principal, head, false, ev); err != nil {
 		return blocked(err)
 	}
 	_, err = s.scm.LandingChecks.DryRunLand(ctx, l.request(repo.GetId(), principal, head, true))
@@ -201,7 +209,7 @@ func (s *Service) Submit(ctx context.Context, repo *scmpb.Repository, cl db.Chan
 		if err != nil {
 			return err
 		}
-		if err := s.check(ctx, r, l, principal, r.GetHead(), true); err != nil {
+		if err := s.check(ctx, r, l, principal, r.GetHead(), true, nil); err != nil {
 			return err
 		}
 		_, err = s.scm.LandingChecks.DryRunLand(ctx, l.request(repo.GetId(), principal, r.GetHead(), true))

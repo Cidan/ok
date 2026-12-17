@@ -277,7 +277,7 @@ func (a *API) status(ctx context.Context, t *target, bc *blockedCache) (*control
 		if bc != nil && bc.key == key {
 			rv.Blocked = bc.reason
 		} else {
-			blocked, err := a.review.Blocked(ctx, t.repo, t.cl, t.scm, t.cl.Author, false)
+			blocked, err := a.review.Blocked(ctx, t.repo, t.cl, t.scm, t.cl.Author, false, ev)
 			if err != nil {
 				return nil, err
 			}

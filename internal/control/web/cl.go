@@ -411,7 +411,7 @@ func (s *Server) buildCL(r *http.Request, t *clTarget) (*pages.CLView, error) {
 	// CL, disabled with the reason until the viewer can land it.
 	if active {
 		v.ShowSubmit = true
-		if v.SubmitBlockedReason, err = s.review.Blocked(ctx, repo, cl, c, me, false); err != nil {
+		if v.SubmitBlockedReason, err = s.review.Blocked(ctx, repo, cl, c, me, false, ev); err != nil {
 			return nil, err
 		}
 		v.CanSubmit = v.SubmitBlockedReason == ""
@@ -421,7 +421,7 @@ func (s *Server) buildCL(r *http.Request, t *clTarget) (*pages.CLView, error) {
 		if v.StackSize > 1 {
 			v.ShowSubmitStack = true
 			v.SubmitStackHref = link + "/submit-stack"
-			if v.SubmitStackBlockedReason, err = s.review.Blocked(ctx, repo, cl, c, me, true); err != nil {
+			if v.SubmitStackBlockedReason, err = s.review.Blocked(ctx, repo, cl, c, me, true, ev); err != nil {
 				return nil, err
 			}
 			v.CanSubmitStack = v.SubmitStackBlockedReason == ""
