@@ -1187,3 +1187,50 @@ func TestMarkAfterMigrationRetriesAndStops(t *testing.T) {
 		t.Fatal("markAfterMigration did not stop after engine stop")
 	}
 }
+
+func TestSelfRetireFinishesRunningDeployment(t *testing.T) {
+	e := newEnv(t, kubesim.Deployment("ok-deploy", "ok-deploy", 1, "old/deploy:1"))
+	e.kinds()
+	wf := "deploy:\n  self:\n    images: {ok-deploy: //ok/deploy:push}\n    workload: {namespace: ok-deploy, deployment: ok-deploy}\n"
+	e.land(1, map[string]string{".ok/workflow/deploy.yaml": wf})
+	blue, green := e.engine(roll.Blue), e.engine(roll.Green)
+	e.tick(blue)
+	e.until(blue, "self deployment reaches roll", func() bool {
+		d := e.byName("self")
+		return d != nil && d.Status == store.Running && d.Stage == store.Roll && e.cluster.Replicas("ok-deploy", "ok-deploy-green") == 1
+	})
+	d := e.byName("self")
+	save := func(st *roll.State) {
+		t.Helper()
+		held, release, ok, err := e.store.LockDeployment(context.Background(), d.ID)
+		if err != nil || !ok {
+			t.Fatalf("LockDeployment: ok=%v err=%v", ok, err)
+		}
+		defer release()
+		if err := blue.saveRoll(held, d, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := loadRoll(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Retire = true
+	save(&st)
+	if err := green.retireLocked(context.Background(), d.ID); err != nil {
+		t.Fatalf("retireLocked mid-roll: %v", err)
+	}
+	if got := e.byName("self"); got.Status != store.Running || e.cluster.Replicas("ok-deploy", "ok-deploy") != 1 {
+		t.Fatalf("mid-roll retireLocked altered state: status=%s blue=%d", got.Status, e.cluster.Replicas("ok-deploy", "ok-deploy"))
+	}
+	st.Stage = roll.StageDone
+	st.Outcome = roll.Rolled
+	st.Retire = true
+	save(&st)
+	if err := green.retireLocked(context.Background(), d.ID); err != nil {
+		t.Fatalf("retireLocked after roll done: %v", err)
+	}
+	if got := e.byName("self"); got.Status != store.Succeeded || e.cluster.Replicas("ok-deploy", "ok-deploy") != 0 {
+		t.Fatalf("post-roll retireLocked: status=%s blue=%d, want succeeded blue=0", got.Status, e.cluster.Replicas("ok-deploy", "ok-deploy"))
+	}
+}

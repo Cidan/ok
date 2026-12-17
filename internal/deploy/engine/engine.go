@@ -531,9 +531,25 @@ func (e *Engine) retireLocked(ctx context.Context, id int64) error {
 	if err != nil {
 		return err
 	}
+	if !d.Self {
+		return nil
+	}
 	st, err := loadRoll(d)
-	if err != nil || !st.Retire {
+	if err != nil {
 		return err
+	}
+	if d.Status == store.Running {
+		if !st.Done() || st.Outcome != roll.Rolled {
+			return nil
+		}
+		if err := e.end(held, d, store.Succeeded, ""); err != nil {
+			return err
+		}
+	} else if d.Status != store.Succeeded {
+		return nil
+	}
+	if !st.Retire {
+		return nil
 	}
 	superseded, err := e.cfg.Store.Superseded(held, d.Repository, d.Deploy, d.ID)
 	if err != nil {
