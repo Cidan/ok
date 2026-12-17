@@ -468,6 +468,21 @@ func retry(ctx context.Context, f func() error) error {
 	}
 }
 
+// needsChangedFiles reports whether job inspects the change's file list. Skipping the SCM diff
+// for jobs that ignore jc.Files avoids streaming large file lists on every build or push.
+func needsChangedFiles(job *automationpb.Job) bool {
+	switch job.GetKind() {
+	case automationpb.Job_KIND_PLAN, automationpb.Job_KIND_RUN:
+		return true
+	case automationpb.Job_KIND_LINT:
+		return !wholeLint(job)
+	case automationpb.Job_KIND_TEST:
+		return workflow.HasPlaceholders(job.GetArgs())
+	default:
+		return false
+	}
+}
+
 // outcome is how a run ended.
 type outcome struct {
 	status automationpb.Run_Status
@@ -735,18 +750,20 @@ func perform(ctx context.Context, cfg Config, files *changedFiles, run *automati
 		if err := json.Unmarshal(change, &jc.Change); err != nil {
 			return outcome{status: automationpb.Run_STATUS_ERROR, reason: "the job context: " + err.Error()}
 		}
-		read, err := files.read(ctx, run.GetRepositoryId(), jc.Change)
-		switch {
-		case ctx.Err() != nil:
-			return outcome{status: automationpb.Run_STATUS_CANCELED, reason: "stopped while reading the change's files", stopped: true}
-		case err != nil:
-			return outcome{status: automationpb.Run_STATUS_ERROR, reason: "reading the change's files: " + err.Error()}
+		if needsChangedFiles(run.GetJob()) {
+			read, err := files.read(ctx, run.GetRepositoryId(), jc.Change)
+			switch {
+			case ctx.Err() != nil:
+				return outcome{status: automationpb.Run_STATUS_CANCELED, reason: "stopped while reading the change's files", stopped: true}
+			case err != nil:
+				return outcome{status: automationpb.Run_STATUS_ERROR, reason: "reading the change's files: " + err.Error()}
+			}
+			jc.Files = read
+			log.Printf("the change touches %d files", len(read))
 		}
-		jc.Files = read
-		log.Printf("the change touches %d files", len(read))
 	}
 	contextFile := ""
-	if jc != nil {
+	if jc != nil && run.GetJob().GetKind() == automationpb.Job_KIND_RUN {
 		contextFile = filepath.Join(cfg.checkout.Dir(), workflow.ContextFile)
 	}
 	if run.GetJob().GetKind() == automationpb.Job_KIND_PLAN && jc == nil {
@@ -769,10 +786,11 @@ func perform(ctx context.Context, cfg Config, files *changedFiles, run *automati
 		log.Printf("the lint is the whole repository's: its %d files", len(tree))
 	}
 	tmp := filepath.Join(cfg.scratch, "run-"+strconv.FormatInt(run.GetId(), 10))
-	// The job context is shown beside the commit's files until the next Sync.
+	// A run job's context is shown beside the commit's files until the next Sync. Compact JSON
+	// keeps large changes below okfs's 256 MiB control-socket message limit.
 	var shown map[string][]byte
 	if contextFile != "" {
-		data, err := json.MarshalIndent(jc, "", "  ")
+		data, err := json.Marshal(jc)
 		if err != nil {
 			return outcome{status: automationpb.Run_STATUS_ERROR, reason: "the job context: " + err.Error()}
 		}

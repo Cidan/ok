@@ -25,8 +25,18 @@ type Set struct {
 	Owners []Owner
 	// AllowSelf is whether the author's own grants count.
 	AllowSelf bool
-	// Files are the files, as given.
+	// Files are the files, as given (sorted and bounded when resolved via NewStream).
 	Files []string
+	// FileCount is the total number of distinct files when Files is truncated (0 when complete; use Count).
+	FileCount int
+}
+
+// Count returns the total number of changed files this set governs.
+func (s *Set) Count() int {
+	if s.FileCount > len(s.Files) {
+		return s.FileCount
+	}
+	return len(s.Files)
 }
 
 // Unrestricted reports whether no OWNERS file governs the set's files.
@@ -39,6 +49,8 @@ type Resolver struct {
 	govern map[string]string // a directory -> the OWNERS file governing it ("" for none)
 	full   map[string]*fullResult
 }
+
+var missingParsed = &parsed{missing: true}
 
 type parsed struct {
 	f        *File
@@ -82,8 +94,9 @@ func (r *Resolver) load(p string) (*parsed, error) {
 	if err != nil {
 		return nil, err
 	}
-	pf := &parsed{missing: !ok}
+	pf := missingParsed
 	if ok {
+		pf = &parsed{}
 		pf.f, pf.problems = Parse(p, data)
 	}
 	r.files[p] = pf
@@ -230,31 +243,68 @@ func at(err error, p string, line int) Problems {
 // by the file's directory-level owners too. Sets are ordered by OWNERS file, then rules; an OWNERS
 // file that cannot be read — a syntax error, a broken import — is an error, so approval fails
 // closed.
-func (r *Resolver) Resolve(files []string) ([]*Set, error) {
-	var sets []*Set
-	byKey := map[string]*Set{}
-	for _, f := range files {
-		dir := path.Dir(f)
-		if dir == "." {
-			dir = ""
-		}
-		gov, err := r.governing(dir)
-		if err != nil {
-			return nil, err
-		}
-		key, set := "", (*Set)(nil)
-		if gov == "" {
-			set = &Set{Owners: []Owner{{Kind: Anyone}}, AllowSelf: true}
+// Stream incrementally resolves changed files into owner sets while retaining at most maxFiles
+// lexicographically smallest file paths per set (0 retains all files in input order). When
+// maxFiles > 0, callers should supply distinct paths; deduplication is exact up to maxFiles.
+type Stream struct {
+	r        *Resolver
+	maxFiles int
+	anyone   *streamSet
+	byFile   map[string]*streamSet
+	byKey    map[string]*streamSet
+	order    []*streamSet
+}
+
+type streamSet struct {
+	set   *Set
+	total int
+}
+
+// NewStream returns a streaming accumulator over r that retains at most maxFiles paths per Set.
+func (r *Resolver) NewStream(maxFiles int) *Stream {
+	return &Stream{r: r, maxFiles: maxFiles, byFile: map[string]*streamSet{}, byKey: map[string]*streamSet{}}
+}
+
+// Add resolves f and merges it into the stream.
+func (st *Stream) Add(f string) error {
+	dir := path.Dir(f)
+	if dir == "." {
+		dir = ""
+	}
+	gov, err := st.r.governing(dir)
+	if err != nil {
+		return err
+	}
+	var ss *streamSet
+	if gov == "" {
+		if st.anyone == nil {
+			ss = &streamSet{set: &Set{Owners: []Owner{{Kind: Anyone}}, AllowSelf: true}}
+			st.anyone = ss
+			st.byKey[""] = ss
+			st.order = append(st.order, ss)
 		} else {
-			e, err := r.governed(gov)
-			if err != nil {
-				return nil, err
+			ss = st.anyone
+		}
+	} else {
+		e, err := st.r.governed(gov)
+		if err != nil {
+			return err
+		}
+		if len(e.rules) == 0 {
+			ss = st.byFile[gov]
+			if ss == nil {
+				k := gov + "\x00"
+				ss = &streamSet{set: &Set{File: gov, Owners: sortedOwners(e.owners), AllowSelf: e.allowSelf}}
+				st.byFile[gov] = ss
+				st.byKey[k] = ss
+				st.order = append(st.order, ss)
 			}
+		} else {
 			rel := strings.TrimPrefix(f, path.Dir(gov)+"/")
 			if path.Dir(gov) == "." {
 				rel = f
 			}
-			owners := map[Owner]bool{}
+			matched := map[Owner]bool{}
 			noParent := false
 			var labels, ids []string
 			for _, rule := range e.rules {
@@ -265,24 +315,49 @@ func (r *Resolver) Resolve(files []string) ([]*Set, error) {
 				labels = append(labels, rule.Label())
 				ids = append(ids, fmt.Sprintf("%s:%d", rule.file, rule.Line))
 				for o := range rule.owners {
-					owners[o] = true
+					matched[o] = true
 				}
 			}
 			if !noParent {
 				for o := range e.owners {
-					owners[o] = true
+					matched[o] = true
 				}
 			}
-			key = gov + "\x00" + strings.Join(ids, "\x00")
-			set = &Set{File: gov, Rules: labels, Owners: sortedOwners(owners), AllowSelf: e.allowSelf}
+			key := gov + "\x00" + strings.Join(ids, "\x00")
+			ss = st.byKey[key]
+			if ss == nil {
+				ss = &streamSet{set: &Set{File: gov, Rules: labels, Owners: sortedOwners(matched), AllowSelf: e.allowSelf}}
+				st.byKey[key] = ss
+				st.order = append(st.order, ss)
+			}
 		}
-		if s, ok := byKey[key]; ok {
-			s.Files = append(s.Files, f)
-			continue
+	}
+	if st.maxFiles <= 0 {
+		ss.set.Files = append(ss.set.Files, f)
+		return nil
+	}
+	i, found := slices.BinarySearch(ss.set.Files, f)
+	if found {
+		return nil
+	}
+	ss.total++
+	if len(ss.set.Files) < st.maxFiles {
+		ss.set.Files = slices.Insert(ss.set.Files, i, f)
+	} else if i < st.maxFiles {
+		copy(ss.set.Files[i+1:], ss.set.Files[i:])
+		ss.set.Files[i] = f
+	}
+	return nil
+}
+
+// Finish returns the accumulated owner sets ordered by File then Rules.
+func (st *Stream) Finish() []*Set {
+	var sets []*Set
+	for _, ss := range st.order {
+		if st.maxFiles > 0 && ss.total > len(ss.set.Files) {
+			ss.set.FileCount = ss.total
 		}
-		set.Files = []string{f}
-		byKey[key] = set
-		sets = append(sets, set)
+		sets = append(sets, ss.set)
 	}
 	slices.SortStableFunc(sets, func(a, b *Set) int {
 		if c := strings.Compare(a.File, b.File); c != 0 {
@@ -290,5 +365,15 @@ func (r *Resolver) Resolve(files []string) ([]*Set, error) {
 		}
 		return strings.Compare(strings.Join(a.Rules, ","), strings.Join(b.Rules, ","))
 	})
-	return sets, nil
+	return sets
+}
+
+func (r *Resolver) Resolve(files []string) ([]*Set, error) {
+	st := r.NewStream(0)
+	for _, f := range files {
+		if err := st.Add(f); err != nil {
+			return nil, err
+		}
+	}
+	return st.Finish(), nil
 }

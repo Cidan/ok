@@ -98,15 +98,68 @@ type Evaluation struct {
 	Head []byte
 	// Files are the paths the current patchset changes (a rename's both paths), and Added those of
 	// them it makes (a rename's new path).
-	Files, Added []string
-	// Governed are the files OWNERS govern — every file but those of main's groups-and-ACLs tree,
-	// which ACLs govern — but for a rollback only those its
-	// author edited by hand (handEdited).
+	Files, Added   []string
+	FilesTruncated bool
+	// Governed are up to maxEvalFiles paths governed by OWNERS — every file except those of
+	// main's groups-and-ACLs tree (which ACLs govern), and for a rollback only those its author
+	// edited by hand.
 	Governed []string
 }
 
-// maxOwnersFileSize caps how much of an OWNERS-config file is read.
-const maxOwnersFileSize = 256 << 10
+const (
+	// maxOwnersFileSize caps how much of an OWNERS-config file is read.
+	maxOwnersFileSize = 256 << 10
+	// ownersProbeBatch bounds how many OWNERS paths are probed for existence in one ReadFilesAt call.
+	ownersProbeBatch = 4096
+	// evalBatchSize bounds how many streamed changed paths are buffered before resolving OWNERS.
+	evalBatchSize = 16384
+	// maxEvalFiles bounds how many paths Evaluate retains in Evaluation.Files, Added, and Governed.
+	maxEvalFiles = 512
+	// maxOwnerSetFiles bounds how many sample paths each owners.Set retains for tooltips.
+	maxOwnerSetFiles = 64
+)
+
+type fileSample struct {
+	files     []string
+	dirs      map[string]struct{}
+	rootSeen  bool
+	truncated bool
+}
+
+func newFileSample() *fileSample {
+	return &fileSample{dirs: map[string]struct{}{}}
+}
+
+func (s *fileSample) add(p string) {
+	d := path.Dir(p)
+	if len(s.files) < maxEvalFiles {
+		s.files = append(s.files, p)
+		if d == "." {
+			s.rootSeen = true
+		} else if len(s.dirs) <= recentMaxDirs {
+			s.dirs[d] = struct{}{}
+		}
+		return
+	}
+	s.truncated = true
+	if d == "." {
+		if !s.rootSeen {
+			s.rootSeen = true
+			s.files = append(s.files, p)
+		}
+		return
+	}
+	if len(s.dirs) <= recentMaxDirs {
+		if _, ok := s.dirs[d]; !ok {
+			s.dirs[d] = struct{}{}
+			s.files = append(s.files, p)
+		}
+	}
+}
+
+func (s *fileSample) saturated() bool {
+	return s.truncated && (s.rootSeen || len(s.dirs) > recentMaxDirs)
+}
 
 // unreachable reports an error of reaching a service, not of what it answered: a call broken off,
 // out of time, or refused for now.
@@ -124,24 +177,34 @@ func unreachable(err error) bool {
 	return false
 }
 
-// ownersSource reads OWNERS-config files at a commit through Browse: the OWNERS along the
-// governed files' directories in one call (ReadFilesAt, prefetch), and anything else the
-// resolver asks for — an import's target — as it asks.
+// ownersSource reads OWNERS-config files at a commit through Browse. prefetch probes candidate
+// paths for existence in chunks (limit 0) and fetches bodies only for regular files that exist,
+// caching both hits and absent paths so each ancestor directory is checked at most once.
 type ownersSource struct {
-	ctx    context.Context
-	scm    *scm.Client
-	repo   int64
-	commit []byte
-	read   map[string]scm.FileAt // the prefetched paths; a nil Value is absent
+	ctx     context.Context
+	scm     *scm.Client
+	repo    int64
+	commit  []byte
+	checked map[string]struct{}
+	present map[string]scm.FileAt
 }
 
-// prefetch reads every OWNERS at or above the files' directories at once: the resolver walks
-// each file's directories up to its nearest OWNERS, an absent one at a time.
+func newOwnersSource(ctx context.Context, client *scm.Client, repo int64, commit []byte) *ownersSource {
+	return &ownersSource{
+		ctx:     ctx,
+		scm:     client,
+		repo:    repo,
+		commit:  commit,
+		checked: map[string]struct{}{},
+		present: map[string]scm.FileAt{},
+	}
+}
+
 func (o *ownersSource) prefetch(files []string) error {
 	if scm.IsRoot(o.commit) || len(files) == 0 {
 		return nil
 	}
-	seen := map[string]bool{}
+	queued := map[string]struct{}{}
 	var paths []string
 	for _, f := range files {
 		for d := path.Dir(f); ; d = path.Dir(d) {
@@ -149,21 +212,43 @@ func (o *ownersSource) prefetch(files []string) error {
 			if d != "." {
 				p = d + "/OWNERS"
 			}
-			if seen[p] {
+			if _, ok := o.checked[p]; ok {
 				break
 			}
-			seen[p] = true
+			if _, ok := queued[p]; ok {
+				break
+			}
+			queued[p] = struct{}{}
 			paths = append(paths, p)
 			if d == "." {
 				break
 			}
 		}
 	}
-	read, err := o.scm.ReadFilesAt(o.ctx, o.repo, o.commit, paths, maxOwnersFileSize+1)
+	var toRead []string
+	for start := 0; start < len(paths); start += ownersProbeBatch {
+		chunk := paths[start:min(start+ownersProbeBatch, len(paths))]
+		probed, err := o.scm.ReadFilesAt(o.ctx, o.repo, o.commit, chunk, 0)
+		if err != nil {
+			return err
+		}
+		for _, p := range chunk {
+			o.checked[p] = struct{}{}
+			if f, ok := probed[p]; ok && f.Value.GetType() == scmpb.EntryType_ENTRY_TYPE_FILE {
+				toRead = append(toRead, p)
+			}
+		}
+	}
+	if len(toRead) == 0 {
+		return nil
+	}
+	read, err := o.scm.ReadFilesAt(o.ctx, o.repo, o.commit, toRead, maxOwnersFileSize+1)
 	if err != nil {
 		return err
 	}
-	o.read = read
+	for p, f := range read {
+		o.present[p] = f
+	}
 	return nil
 }
 
@@ -171,11 +256,15 @@ func (o *ownersSource) Read(p string) ([]byte, bool, error) {
 	if scm.IsRoot(o.commit) {
 		return nil, false, nil
 	}
-	if f, ok := o.read[p]; ok {
+	if f, ok := o.present[p]; ok {
 		return ownersFile(p, f.Value, f.Data, uint64(len(f.Data)) > maxOwnersFileSize)
+	}
+	if _, ok := o.checked[p]; ok {
+		return nil, false, nil
 	}
 	data, v, truncated, err := o.scm.ReadFile(o.ctx, o.repo, o.commit, p, maxOwnersFileSize+1)
 	if code := status.Code(err); code == codes.NotFound || code == codes.InvalidArgument {
+		o.checked[p] = struct{}{}
 		return nil, false, nil
 	}
 	if err != nil {
@@ -194,38 +283,6 @@ func ownersFile(p string, v *scmpb.TreeValue, data []byte, truncated bool) ([]by
 		return nil, false, fmt.Errorf("%s is larger than %d bytes", p, maxOwnersFileSize)
 	}
 	return data, true, nil
-}
-
-// changedFiles lists the paths a patchset changes against its base, a rename as both its
-// paths (both need their owners' approval).
-func (s *Service) changedFiles(ctx context.Context, repo int64, ps *scmpb.Patchset) (files, added []string, err error) {
-	baseTree, err := s.scm.Tree(ctx, repo, ps.GetBaseCommitId())
-	if err != nil {
-		return nil, nil, err
-	}
-	tree, err := s.scm.Tree(ctx, repo, ps.GetCommitId())
-	if err != nil {
-		return nil, nil, err
-	}
-	err = s.scm.StreamDiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: baseTree, ToTree: tree, PathsOnly: true}, func(batch []*scmpb.PathChange) error {
-		for _, c := range batch {
-			files = append(files, c.GetPath())
-			switch c.GetKind() {
-			case scmpb.PathChange_KIND_ADDED:
-				added = append(added, c.GetPath())
-			case scmpb.PathChange_KIND_RENAMED:
-				added = append(added, c.GetPath())
-				if c.GetOldPath() != "" {
-					files = append(files, c.GetOldPath())
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return files, added, nil
 }
 
 // DirOf is the directory a path is directly in: "" for one at the repository's root.
@@ -267,17 +324,116 @@ func (s *Service) Evaluate(ctx context.Context, cl db.ChangeList, c *scmpb.Chang
 	if ps == nil {
 		return nil, fmt.Errorf("CL %d has no patchset %d", cl.Number, c.GetCurrentPatchset())
 	}
-	files, added, err := s.changedFiles(ctx, cl.Repo, ps)
+	baseTree, err := s.scm.Tree(ctx, cl.Repo, ps.GetBaseCommitId())
 	if err != nil {
 		return nil, fmt.Errorf("the files CL %d changes: %w", cl.Number, err)
 	}
+	psTree, err := s.scm.Tree(ctx, cl.Repo, ps.GetCommitId())
+	if err != nil {
+		return nil, fmt.Errorf("the files CL %d changes: %w", cl.Number, err)
+	}
+	treeDir, err := s.TreeDir(ctx, cl.Repo, head)
+	if err != nil {
+		return nil, fmt.Errorf("main's repository settings: %w", err)
+	}
 	rollback := c.GetRollback() != nil
-	governed := files
+	var firstPS *scmpb.Patchset
+	var differs map[string]bool
+	initialRollback := false
 	if rollback {
-		if governed, err = s.handEdited(ctx, cl.Repo, c, ps, files); err != nil {
-			return nil, fmt.Errorf("the files rollback CL %d edits by hand: %w", cl.Number, err)
+		firstPS = scm.Patchset(c, 1)
+		if firstPS == nil {
+			return nil, fmt.Errorf("the files rollback CL %d edits by hand: CL %d has no first patchset", cl.Number, c.GetNumber())
+		}
+		if firstPS.GetNumber() == ps.GetNumber() {
+			initialRollback = true
+		} else {
+			if differs, err = s.rollbackDiffers(ctx, cl.Repo, firstPS, psTree); err != nil {
+				return nil, fmt.Errorf("the files rollback CL %d edits by hand: %w", cl.Number, err)
+			}
 		}
 	}
+
+	sample := newFileSample()
+	src := newOwnersSource(ctx, s.scm, cl.Repo, head)
+	ownersStream := owners.NewResolver(src).NewStream(maxOwnerSetFiles)
+	var (
+		added     []string
+		treeFiles []string
+		govSample []string
+		pending   []string
+		ownersErr error
+	)
+	flush := func() {
+		if len(pending) == 0 || ownersErr != nil {
+			pending = pending[:0]
+			return
+		}
+		if err := src.prefetch(pending); err != nil {
+			ownersErr = fmt.Errorf("read OWNERS: %w", err)
+			pending = pending[:0]
+			return
+		}
+		for _, f := range pending {
+			if err := ownersStream.Add(f); err != nil {
+				ownersErr = err
+				break
+			}
+		}
+		pending = pending[:0]
+	}
+	visit := func(p string) {
+		sample.add(p)
+		if initialRollback || (rollback && !differs[p]) {
+			return
+		}
+		if inTree(treeDir, p) {
+			treeFiles = append(treeFiles, p)
+			return
+		}
+		if len(govSample) < maxEvalFiles {
+			govSample = append(govSample, p)
+		}
+		if ownersErr != nil {
+			return
+		}
+		pending = append(pending, p)
+		if len(pending) >= evalBatchSize {
+			flush()
+		}
+	}
+	if err := s.scm.StreamDiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: cl.Repo, FromTree: baseTree, ToTree: psTree, PathsOnly: true}, func(batch []*scmpb.PathChange) error {
+		for _, ch := range batch {
+			visit(ch.GetPath())
+			switch ch.GetKind() {
+			case scmpb.PathChange_KIND_ADDED:
+				if len(added) < maxEvalFiles {
+					added = append(added, ch.GetPath())
+				}
+			case scmpb.PathChange_KIND_RENAMED:
+				if len(added) < maxEvalFiles {
+					added = append(added, ch.GetPath())
+				}
+				if ch.GetOldPath() != "" {
+					visit(ch.GetOldPath())
+				}
+			}
+			if unreachable(ownersErr) {
+				return scm.ErrStop
+			}
+			if (initialRollback || (rollback && len(differs) == 0)) && sample.saturated() {
+				return scm.ErrStop
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("the files CL %d changes: %w", cl.Number, err)
+	}
+	flush()
+	if unreachable(ownersErr) {
+		return nil, ownersErr
+	}
+
 	rows, err := s.db.Grants(ctx, cl.Repo, cl.Number)
 	if err != nil {
 		return nil, err
@@ -289,33 +445,33 @@ func (s *Service) Evaluate(ctx context.Context, cl db.ChangeList, c *scmpb.Chang
 	grants := grantsOf(rows)
 	var idReqs []IdentityReq
 	var idErr error
-	treeDir, err := s.TreeDir(ctx, cl.Repo, head)
-	if err != nil {
-		return nil, fmt.Errorf("main's repository settings: %w", err)
-	}
-	if treeFiles, rest := splitTree(treeDir, governed); len(treeFiles) > 0 {
+	if len(treeFiles) > 0 {
 		base := head
 		if rollback {
-			base = scm.Patchset(c, 1).GetCommitId()
+			base = firstPS.GetCommitId()
 		}
 		reqs, ok, failed, err := s.evaluateIdentity(ctx, cl, treeDir, base, ps.GetCommitId(), treeFiles, grants)
 		if err != nil {
 			return nil, fmt.Errorf("CL %d's change to the groups-and-ACLs tree: %w", cl.Number, err)
 		}
 		if ok {
-			idReqs, idErr, governed = reqs, failed, rest
+			idReqs, idErr = reqs, failed
+		} else {
+			for _, f := range treeFiles {
+				if len(govSample) < maxEvalFiles {
+					govSample = append(govSample, f)
+				}
+				if ownersErr == nil {
+					pending = append(pending, f)
+				}
+			}
+			flush()
 		}
 	}
-	src := &ownersSource{ctx: ctx, scm: s.scm, repo: cl.Repo, commit: head}
 	var sets []*owners.Set
-	ownersErr := src.prefetch(governed)
-	if ownersErr != nil {
-		ownersErr = fmt.Errorf("read OWNERS: %w", ownersErr)
-	} else {
-		sets, ownersErr = owners.NewResolver(src).Resolve(governed)
-	}
 	var ow owned
 	if ownersErr == nil {
+		sets = ownersStream.Finish()
 		ow, ownersErr = s.owned(ctx, sets)
 	}
 	if unreachable(ownersErr) {
@@ -325,26 +481,11 @@ func (s *Service) Evaluate(ctx context.Context, cl db.ChangeList, c *scmpb.Chang
 	}
 	st := evaluate(sets, ownersErr, grants, cl.Author, unresolved, rollback, ow)
 	st.Identity, st.IdentityErr = idReqs, idErr
-	return &Evaluation{Status: st, Head: head, Files: files, Added: added, Governed: governed}, nil
+	return &Evaluation{Status: st, Head: head, Files: sample.files, Added: added, FilesTruncated: sample.truncated, Governed: govSample}, nil
 }
 
-// handEdited are the files a rollback CL's current patchset changes to anything but what its
-// first patchset — the inverse change the SCM computed — has there: its author's own edits,
-// such as the paths the rollback left. The rest is the landed CLs' changes undone, which
-// needs no Approval.
-func (s *Service) handEdited(ctx context.Context, repo int64, c *scmpb.ChangeList, ps *scmpb.Patchset, files []string) ([]string, error) {
-	first := scm.Patchset(c, 1)
-	if first == nil {
-		return nil, fmt.Errorf("CL %d has no first patchset", c.GetNumber())
-	}
-	if first.GetNumber() == ps.GetNumber() {
-		return nil, nil
-	}
+func (s *Service) rollbackDiffers(ctx context.Context, repo int64, first *scmpb.Patchset, to []byte) (map[string]bool, error) {
 	from, err := s.scm.Tree(ctx, repo, first.GetCommitId())
-	if err != nil {
-		return nil, err
-	}
-	to, err := s.scm.Tree(ctx, repo, ps.GetCommitId())
 	if err != nil {
 		return nil, err
 	}
@@ -360,13 +501,7 @@ func (s *Service) handEdited(ctx context.Context, repo int64, c *scmpb.ChangeLis
 	}); err != nil {
 		return nil, err
 	}
-	var out []string
-	for _, f := range files {
-		if differs[f] {
-			out = append(out, f)
-		}
-	}
-	return out, nil
+	return differs, nil
 }
 
 // Refresh re-derives a CL's approved projection from a live evaluation, recording when it

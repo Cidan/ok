@@ -314,7 +314,7 @@ func (s *Server) buildCL(r *http.Request, t *clTarget) (*pages.CLView, error) {
 	}
 	for _, o := range st.Owners {
 		set := pages.CLOwnerSet{
-			Label: review.OwnersLabel(o.Set), NumFiles: len(o.Set.Files), FilesTitle: filesTitle(o.Set.Files), Satisfied: o.Satisfied, Implicit: o.Implicit,
+			Label: review.OwnersLabel(o.Set), NumFiles: o.Set.Count(), FilesTitle: filesTitle(o.Set.Files, o.Set.Count()), Satisfied: o.Satisfied, Implicit: o.Implicit,
 			AllowSelf: o.Set.AllowSelf, ApprovedBy: handles(o.ApprovedBy),
 		}
 		if o.Set.File != "" {
@@ -657,11 +657,12 @@ const titleFiles = 20
 
 // filesTitle names an owner set's files, one to a line: the first few of many, and how many
 // more.
-func filesTitle(files []string) string {
-	if len(files) <= titleFiles {
+func filesTitle(files []string, total int) string {
+	if total <= len(files) && len(files) <= titleFiles {
 		return strings.Join(files, "\n")
 	}
-	return strings.Join(files[:titleFiles], "\n") + fmt.Sprintf("\n… and %d more", len(files)-titleFiles)
+	n := min(len(files), titleFiles)
+	return strings.Join(files[:n], "\n") + fmt.Sprintf("\n… and %d more", total-n)
 }
 
 func portKind(s review.PortState) string {

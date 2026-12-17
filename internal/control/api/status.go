@@ -138,9 +138,10 @@ type blockedCache struct {
 	// What the last read found of what the CL's status depends on, for the watch to register on
 	// (watched): whether it is active, the files its current patchset changes and adds, and the
 	// unlanded CLs of its stack below it.
-	active       bool
-	files, added []string
-	ancestors    []int64
+	active         bool
+	files, added   []string
+	filesTruncated bool
+	ancestors      []int64
 	// Once it lands: its commit, and the deployments covering it as the deployer last listed them
 	// (DeploySubjects).
 	landed      []byte
@@ -190,6 +191,9 @@ func watched(bc *blockedCache, number int64) []string {
 	out := stackOf(bc, number)
 	if !bc.active {
 		return out
+	}
+	if bc.filesTruncated {
+		return append(out, wait.HeadSubject(bc.repo))
 	}
 	paths := map[string]bool{}
 	for _, f := range bc.files {
@@ -367,7 +371,7 @@ func (a *API) reviewOut(ctx context.Context, t *target) (*controlpb.Review, *rev
 	for _, o := range s.Owners {
 		set := &controlpb.OwnerSet{Satisfied: o.Satisfied, Implicit: o.Implicit}
 		if o.Set != nil {
-			set.Config, set.Rules, set.Files = o.Set.File, o.Set.Rules, int32(len(o.Set.Files))
+			set.Config, set.Rules, set.Files = o.Set.File, o.Set.Rules, int32(o.Set.Count())
 			for _, w := range o.Set.Owners {
 				set.Owners = append(set.Owners, ownerOut(w))
 			}
@@ -633,9 +637,9 @@ func (a *API) deploymentURL(repo string, id, number int64) string {
 // dependsOn records in bc what a watch of t registers on (watched): its files, as ev found them, and
 // the unlanded CLs of its stack below it.
 func (a *API) dependsOn(ctx context.Context, t *target, ev *review.Evaluation, bc *blockedCache) error {
-	bc.active, bc.files, bc.added, bc.ancestors = t.cl.Status.Active(), nil, nil, nil
+	bc.active, bc.files, bc.added, bc.filesTruncated, bc.ancestors = t.cl.Status.Active(), nil, nil, false, nil
 	if ev != nil {
-		bc.files, bc.added = ev.Files, ev.Added
+		bc.files, bc.added, bc.filesTruncated = ev.Files, ev.Added, ev.FilesTruncated
 	}
 	for n, depth := t.cl.ParentNumber, 0; n != 0 && depth < maxStack; depth++ {
 		bc.ancestors = append(bc.ancestors, n)

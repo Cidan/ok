@@ -432,3 +432,22 @@ func TestHumanHandle(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamBoundedFiles(t *testing.T) {
+	st := NewResolver(repo{"a/OWNERS": "user: alice\n"}).NewStream(3)
+	for _, f := range []string{"a/5", "a/2", "a/4", "a/1", "a/3", "a/2", "b/9", "b/8"} {
+		if err := st.Add(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sets := st.Finish()
+	if len(sets) != 2 {
+		t.Fatalf("got %d sets, want 2", len(sets))
+	}
+	if sets[0].File != "" || sets[0].FileCount != 0 || sets[0].Count() != 2 || !reflect.DeepEqual(sets[0].Files, []string{"b/8", "b/9"}) {
+		t.Errorf("untruncated set = %+v", *sets[0])
+	}
+	if sets[1].File != "a/OWNERS" || sets[1].FileCount != 5 || sets[1].Count() != 5 || !reflect.DeepEqual(sets[1].Files, []string{"a/1", "a/2", "a/3"}) {
+		t.Errorf("truncated set = %+v", *sets[1])
+	}
+}
