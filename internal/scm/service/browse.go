@@ -264,36 +264,71 @@ func pathChangeKindOut(k store.PathChangeKind) scmpb.PathChange_Kind {
 	return scmpb.PathChange_KIND_UNSPECIFIED
 }
 
-func (s *Browse) DiffTrees(ctx context.Context, req *scmpb.DiffTreesRequest) (*scmpb.DiffTreesResponse, error) {
-	if _, err := caller(ctx); err != nil {
-		return nil, err
-	}
-	var from, to encoding.ID
+func parseDiffTreesRequest(req *scmpb.DiffTreesRequest) (from, to encoding.ID, opts store.DiffTreesOptions, err error) {
 	if f, err := optionalID(req.GetFromTree(), "from_tree"); err != nil {
-		return nil, err
+		return encoding.ID{}, encoding.ID{}, store.DiffTreesOptions{}, err
 	} else if f != nil {
 		from = *f
 	}
 	if t, err := optionalID(req.GetToTree(), "to_tree"); err != nil {
-		return nil, err
+		return encoding.ID{}, encoding.ID{}, store.DiffTreesOptions{}, err
 	} else if t != nil {
 		to = *t
 	}
-	changes, err := s.c.store.DiffTrees(ctx, req.GetRepositoryId(), from, to, req.GetPathPrefixes(), req.GetDetectRenames(), int(req.GetRenameSimilarityPercent()))
-	if err != nil {
-		return nil, toStatus(err)
+	opts = store.DiffTreesOptions{
+		Prefixes:      req.GetPathPrefixes(),
+		DetectRenames: req.GetDetectRenames(),
+		Similarity:    int(req.GetRenameSimilarityPercent()),
+		PathsOnly:     req.GetPathsOnly(),
 	}
-	out := &scmpb.DiffTreesResponse{}
-	for _, c := range changes {
-		out.Changes = append(out.Changes, &scmpb.PathChange{
+	return from, to, opts, nil
+}
+
+func pathChangesOut(changes []store.PathChange) []*scmpb.PathChange {
+	out := make([]*scmpb.PathChange, len(changes))
+	for i, c := range changes {
+		out[i] = &scmpb.PathChange{
 			Kind:    pathChangeKindOut(c.Kind),
 			Path:    c.Path,
 			OldPath: c.OldPath,
 			Before:  valueOut(c.Before),
 			After:   valueOut(c.After),
-		})
+		}
 	}
-	return out, nil
+	return out
+}
+
+func (s *Browse) DiffTrees(ctx context.Context, req *scmpb.DiffTreesRequest) (*scmpb.DiffTreesResponse, error) {
+	if _, err := caller(ctx); err != nil {
+		return nil, err
+	}
+	from, to, opts, err := parseDiffTreesRequest(req)
+	if err != nil {
+		return nil, err
+	}
+	changes, err := s.c.store.DiffTreesWithOptions(ctx, req.GetRepositoryId(), from, to, opts)
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	return &scmpb.DiffTreesResponse{Changes: pathChangesOut(changes)}, nil
+}
+
+func (s *Browse) StreamDiffTrees(req *scmpb.DiffTreesRequest, stream grpc.ServerStreamingServer[scmpb.DiffTreesResponse]) error {
+	ctx := stream.Context()
+	if _, err := caller(ctx); err != nil {
+		return err
+	}
+	from, to, opts, err := parseDiffTreesRequest(req)
+	if err != nil {
+		return err
+	}
+	err = s.c.store.StreamDiffTrees(ctx, req.GetRepositoryId(), from, to, opts, func(batch []store.PathChange) error {
+		if len(batch) == 0 {
+			return nil
+		}
+		return stream.Send(&scmpb.DiffTreesResponse{Changes: pathChangesOut(batch)})
+	})
+	return toStatus(err)
 }
 
 // maxDiffPairs bounds the file pairs one DiffFiles call diffs.

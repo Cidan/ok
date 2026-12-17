@@ -55,13 +55,13 @@ func (s *Server) changes(ctx context.Context, repo int64, from, to []byte) (*cha
 	if cs := s.changeCache.get(key); cs != nil {
 		return cs, nil
 	}
-	resp, err := s.scm.Browse.DiffTrees(ctx, &scmpb.DiffTreesRequest{
+	changes, err := s.scm.DiffTreesAll(ctx, &scmpb.DiffTreesRequest{
 		RepositoryId: repo, FromTree: fromTree, ToTree: toTree, DetectRenames: true, RenameSimilarityPercent: review.RenameSimilarity,
 	})
 	if err != nil {
 		return nil, err
 	}
-	cs := &changeSet{fromTree: fromTree, toTree: toTree, changes: resp.GetChanges()}
+	cs := &changeSet{fromTree: fromTree, toTree: toTree, changes: changes}
 	s.changeCache.put(key, cs)
 	return cs, nil
 }

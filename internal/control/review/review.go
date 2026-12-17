@@ -207,21 +207,23 @@ func (s *Service) changedFiles(ctx context.Context, repo int64, ps *scmpb.Patchs
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, err := s.scm.Browse.DiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: baseTree, ToTree: tree})
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, c := range resp.GetChanges() {
-		files = append(files, c.GetPath())
-		switch c.GetKind() {
-		case scmpb.PathChange_KIND_ADDED:
-			added = append(added, c.GetPath())
-		case scmpb.PathChange_KIND_RENAMED:
-			added = append(added, c.GetPath())
-			if c.GetOldPath() != "" {
-				files = append(files, c.GetOldPath())
+	err = s.scm.StreamDiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: baseTree, ToTree: tree, PathsOnly: true}, func(batch []*scmpb.PathChange) error {
+		for _, c := range batch {
+			files = append(files, c.GetPath())
+			switch c.GetKind() {
+			case scmpb.PathChange_KIND_ADDED:
+				added = append(added, c.GetPath())
+			case scmpb.PathChange_KIND_RENAMED:
+				added = append(added, c.GetPath())
+				if c.GetOldPath() != "" {
+					files = append(files, c.GetOldPath())
+				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return files, added, nil
 }
@@ -346,16 +348,17 @@ func (s *Service) handEdited(ctx context.Context, repo int64, c *scmpb.ChangeLis
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.scm.Browse.DiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to})
-	if err != nil {
-		return nil, err
-	}
 	differs := map[string]bool{}
-	for _, ch := range resp.GetChanges() {
-		differs[ch.GetPath()] = true
-		if ch.GetOldPath() != "" {
-			differs[ch.GetOldPath()] = true
+	if err := s.scm.StreamDiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to, PathsOnly: true}, func(batch []*scmpb.PathChange) error {
+		for _, ch := range batch {
+			differs[ch.GetPath()] = true
+			if ch.GetOldPath() != "" {
+				differs[ch.GetOldPath()] = true
+			}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	var out []string
 	for _, f := range files {

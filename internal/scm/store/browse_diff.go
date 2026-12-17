@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"path"
 	"sort"
 	"strings"
 	"sync"
@@ -37,18 +38,62 @@ type PathChange struct {
 // names none: jj's, 50%.
 const DefaultSimilarity = 50
 
+const (
+	// diffStreamBatch is the maximum number of PathChange entries emitted per StreamDiffTrees
+	// callback (and filled per batch when metadata is requested).
+	diffStreamBatch = 4096
+	// maxRenameExpand bounds unmatched leaf expansion during rename detection so swapping huge
+	// unrelated subtrees cannot exhaust memory; identical-subtree renames stream without expansion.
+	maxRenameExpand = 200_000
+)
+
+// DiffTreesOptions configures DiffTreesWithOptions and StreamDiffTrees.
+type DiffTreesOptions struct {
+	Prefixes      []string
+	DetectRenames bool
+	Similarity    int
+	PathsOnly     bool
+}
+
 // DiffTrees reports the leaf paths that differ between two trees (the empty tree when
 // from or to is zero), in path order, limited to paths under prefixes when any are given.
 // With detectRenames, a deletion and an addition with the same copy history are a rename,
 // and then the rest pair by content similarity at similarity percent: a deletion's match
 // is a rename, a modified file's a copy.
 func (s *Store) DiffTrees(ctx context.Context, repo int64, from, to encoding.ID, prefixes []string, detectRenames bool, similarity int) ([]PathChange, error) {
-	prefixes, err := cleanPrefixes(prefixes)
+	return s.DiffTreesWithOptions(ctx, repo, from, to, DiffTreesOptions{
+		Prefixes:      prefixes,
+		DetectRenames: detectRenames,
+		Similarity:    similarity,
+	})
+}
+
+// DiffTreesWithOptions is DiffTrees with explicit DiffTreesOptions, sorted by Path.
+func (s *Store) DiffTreesWithOptions(ctx context.Context, repo int64, from, to encoding.ID, opts DiffTreesOptions) ([]PathChange, error) {
+	var out []PathChange
+	err := s.StreamDiffTrees(ctx, repo, from, to, opts, func(batch []PathChange) error {
+		out = append(out, batch...)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// StreamDiffTrees walks differing leaves between from and to and invokes emit with chunks of up
+// to diffStreamBatch entries. When PathsOnly is true, Before and After are omitted and file sizes
+// and symlink targets are not read. When DetectRenames is true, identical deleted/added subtrees
+// are matched by TreeID and streamed as PathRenamed without materializing all their leaves.
+func (s *Store) StreamDiffTrees(ctx context.Context, repo int64, from, to encoding.ID, opts DiffTreesOptions, emit func([]PathChange) error) error {
+	prefixes, err := cleanPrefixes(opts.Prefixes)
+	if err != nil {
+		return err
+	}
+	similarity := opts.Similarity
 	if similarity < 0 || similarity > 100 {
-		return nil, invalid("rename similarity %d%% is outside 0-100", similarity)
+		return invalid("rename similarity %d%% is outside 0-100", similarity)
 	}
 	if similarity == 0 {
 		similarity = DefaultSimilarity
@@ -59,77 +104,416 @@ func (s *Store) DiffTrees(ctx context.Context, repo int64, from, to encoding.ID,
 	if to == (encoding.ID{}) {
 		to = encoding.EmptyTreeID
 	}
-	tr := treeReader{ctx: ctx, s: s, repo: repo}
-	var leaves []leafChange
-	collect := func(c leafChange) error {
-		leaves = append(leaves, c)
+	if from == to {
 		return nil
 	}
-	if len(prefixes) == 0 {
-		if err := diffTrees(tr, from, to, "", collect); err != nil {
-			return nil, err
+	bs := newBoundedTreeStore(treeReader{ctx: ctx, s: s, repo: repo})
+	em := &diffEmitter{
+		ctx:       ctx,
+		s:         s,
+		repo:      repo,
+		pathsOnly: opts.PathsOnly,
+		emit:      emit,
+		batch:     make([]PathChange, 0, min(diffStreamBatch, 256)),
+	}
+	if !opts.DetectRenames {
+		collect := func(l leafChange) error {
+			return em.push(pathChangeFromLeaf(l, opts.PathsOnly))
 		}
-	} else {
-		for _, p := range outermost(prefixes) {
-			va, err := lookupPath(tr, from, p)
-			if err != nil {
-				return nil, err
+		if len(prefixes) == 0 {
+			if err := diffTreesStreaming(bs, from, to, "", collect); err != nil {
+				return err
 			}
-			vb, err := lookupPath(tr, to, p)
-			if err != nil {
-				return nil, err
-			}
-			la, sa := split(va)
-			lb, sb := split(vb)
-			if !sameValue(la, lb) {
-				leaves = append(leaves, leafChange{Path: p, Before: la, After: lb})
-			}
-			if err := diffTrees(tr, sa, sb, p, collect); err != nil {
-				return nil, err
+		} else {
+			for _, p := range outermost(prefixes) {
+				if err := streamPrefixDiff(bs, from, to, p, collect); err != nil {
+					return err
+				}
 			}
 		}
+		return em.flush()
 	}
 
-	out := make([]PathChange, 0, len(leaves))
-	for _, l := range leaves {
-		c := PathChange{Path: l.Path}
+	if err := s.streamDiffWithRenames(ctx, repo, bs, from, to, prefixes, float32(similarity)/100, opts.PathsOnly, em); err != nil {
+		return err
+	}
+	return em.flush()
+}
+
+type diffEmitter struct {
+	ctx       context.Context
+	s         *Store
+	repo      int64
+	pathsOnly bool
+	emit      func([]PathChange) error
+	batch     []PathChange
+}
+
+func (e *diffEmitter) push(c PathChange) error {
+	if e.pathsOnly {
+		c.Before, c.After = nil, nil
+	}
+	e.batch = append(e.batch, c)
+	if len(e.batch) >= diffStreamBatch {
+		return e.flush()
+	}
+	return nil
+}
+
+func (e *diffEmitter) flush() error {
+	if len(e.batch) == 0 {
+		return nil
+	}
+	if err := e.ctx.Err(); err != nil {
+		return err
+	}
+	if !e.pathsOnly {
+		vals := make([]*BrowseValue, 0, len(e.batch)*2)
+		for i := range e.batch {
+			if e.batch[i].Before != nil {
+				vals = append(vals, e.batch[i].Before)
+			}
+			if e.batch[i].After != nil {
+				vals = append(vals, e.batch[i].After)
+			}
+		}
+		if err := e.s.fill(e.ctx, e.repo, vals); err != nil {
+			return err
+		}
+	}
+	if err := e.emit(e.batch); err != nil {
+		return err
+	}
+	clear(e.batch)
+	e.batch = e.batch[:0]
+	return nil
+}
+
+func pathChangeFromLeaf(l leafChange, pathsOnly bool) PathChange {
+	c := PathChange{Path: l.Path}
+	switch {
+	case l.Before == nil:
+		c.Kind = PathAdded
+	case l.After == nil:
+		c.Kind = PathDeleted
+	case l.Before.Kind != l.After.Kind:
+		c.Kind = PathTypeChanged
+	default:
+		c.Kind = PathModified
+	}
+	if !pathsOnly {
 		if l.Before != nil {
 			c.Before = &BrowseValue{TreeValue: *l.Before}
 		}
 		if l.After != nil {
 			c.After = &BrowseValue{TreeValue: *l.After}
 		}
-		switch {
-		case c.Before == nil:
-			c.Kind = PathAdded
-		case c.After == nil:
-			c.Kind = PathDeleted
-		case c.Before.Kind != c.After.Kind:
-			c.Kind = PathTypeChanged
-		default:
-			c.Kind = PathModified
-		}
-		out = append(out, c)
 	}
-	if detectRenames {
-		if out, err = s.detectRenames(ctx, repo, out, float32(similarity)/100); err != nil {
+	return c
+}
+
+func streamPrefixDiff(bs *boundedTreeStore, from, to encoding.ID, p string, collect func(leafChange) error) error {
+	va, err := lookupPath(bs, from, p)
+	if err != nil {
+		return err
+	}
+	vb, err := lookupPath(bs, to, p)
+	if err != nil {
+		return err
+	}
+	la, sa := split(va)
+	lb, sb := split(vb)
+	if !sameValue(la, lb) {
+		if err := collect(leafChange{Path: p, Before: la, After: lb}); err != nil {
+			return err
+		}
+	}
+	return diffTreesStreaming(bs, sa, sb, p, collect)
+}
+
+type namedSubtree struct {
+	path string
+	id   encoding.ID
+}
+
+// collectSharedDiff walks only directories present in both a and b (with differing IDs), emitting
+// differing leaves to leaves and recording one-sided subtrees in delTrees / addTrees without
+// descending into them.
+func collectSharedDiff(bs *boundedTreeStore, a, b encoding.ID, dir string, leaves *[]PathChange, delTrees, addTrees *[]namedSubtree) error {
+	if a == b {
+		return nil
+	}
+	if a == encoding.EmptyTreeID {
+		*addTrees = append(*addTrees, namedSubtree{path: dir, id: b})
+		return nil
+	}
+	if b == encoding.EmptyTreeID {
+		*delTrees = append(*delTrees, namedSubtree{path: dir, id: a})
+		return nil
+	}
+	if err := bs.prefetchPairs([][2]encoding.ID{{a, b}}); err != nil {
+		return err
+	}
+	ta, tb, large, err := bs.largeDiff(a, b)
+	if err != nil {
+		return err
+	}
+	if !large {
+		if ta, err = bs.readTree(a); err != nil {
+			return err
+		}
+		if tb, err = bs.readTree(b); err != nil {
+			return err
+		}
+	}
+	ea, eb := entries(ta), entries(tb)
+	ns := names(ta, tb)
+	var both [][2]encoding.ID
+	for _, name := range ns {
+		va, vb := ea[name], eb[name]
+		if sameValue(va, vb) {
+			continue
+		}
+		_, sa := split(va)
+		_, sb := split(vb)
+		if sa != encoding.EmptyTreeID && sb != encoding.EmptyTreeID && sa != sb {
+			both = append(both, [2]encoding.ID{sa, sb})
+		}
+	}
+	if len(both) > 0 && len(both) <= streamingTreeCacheMax {
+		if err := bs.prefetchPairs(both); err != nil {
+			return err
+		}
+	}
+	for _, name := range ns {
+		va, vb := ea[name], eb[name]
+		if sameValue(va, vb) {
+			continue
+		}
+		p := joinPath(dir, name)
+		la, sa := split(va)
+		lb, sb := split(vb)
+		if !sameValue(la, lb) {
+			*leaves = append(*leaves, pathChangeFromLeaf(leafChange{Path: p, Before: la, After: lb}, false))
+		}
+		switch {
+		case sa == sb:
+		case sa == encoding.EmptyTreeID:
+			*addTrees = append(*addTrees, namedSubtree{path: p, id: sb})
+		case sb == encoding.EmptyTreeID:
+			*delTrees = append(*delTrees, namedSubtree{path: p, id: sa})
+		default:
+			if err := collectSharedDiff(bs, sa, sb, p, leaves, delTrees, addTrees); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// expandSubtreeLevel reads one directory level of trees, appending leaves to outLeaves and child
+// subtrees to next.
+func expandSubtreeLevel(bs *boundedTreeStore, trees []namedSubtree, added bool, outLeaves *[]PathChange) ([]namedSubtree, error) {
+	if len(trees) == 0 {
+		return nil, nil
+	}
+	var pairs [][2]encoding.ID
+	for _, st := range trees {
+		pairs = append(pairs, [2]encoding.ID{st.id, encoding.EmptyTreeID})
+	}
+	if len(pairs) <= streamingTreeCacheMax {
+		if err := bs.prefetchPairs(pairs); err != nil {
 			return nil, err
 		}
 	}
-	var vals []*BrowseValue
-	for i := range out {
-		if out[i].Before != nil {
-			vals = append(vals, out[i].Before)
+	var next []namedSubtree
+	for _, st := range trees {
+		t, err := bs.readTree(st.id)
+		if err != nil {
+			return nil, err
 		}
-		if out[i].After != nil {
-			vals = append(vals, out[i].After)
+		for i := range t.Entries {
+			e := &t.Entries[i]
+			p := joinPath(st.path, e.Name)
+			if e.Value.Kind == encoding.TreeValueTree {
+				if e.Value.ID != encoding.EmptyTreeID {
+					next = append(next, namedSubtree{path: p, id: e.Value.ID})
+				}
+				continue
+			}
+			v := e.Value
+			if added {
+				*outLeaves = append(*outLeaves, pathChangeFromLeaf(leafChange{Path: p, After: &v}, false))
+			} else {
+				*outLeaves = append(*outLeaves, pathChangeFromLeaf(leafChange{Path: p, Before: &v}, false))
+			}
 		}
 	}
-	if err := s.fill(ctx, repo, vals); err != nil {
-		return nil, err
+	return next, nil
+}
+
+func (s *Store) streamDiffWithRenames(ctx context.Context, repo int64, bs *boundedTreeStore, from, to encoding.ID, prefixes []string, pct float32, pathsOnly bool, em *diffEmitter) error {
+	var leaves []PathChange
+	var delTrees, addTrees []namedSubtree
+	if len(prefixes) == 0 {
+		if err := collectSharedDiff(bs, from, to, "", &leaves, &delTrees, &addTrees); err != nil {
+			return err
+		}
+	} else {
+		for _, p := range outermost(prefixes) {
+			va, err := lookupPath(bs, from, p)
+			if err != nil {
+				return err
+			}
+			vb, err := lookupPath(bs, to, p)
+			if err != nil {
+				return err
+			}
+			la, sa := split(va)
+			lb, sb := split(vb)
+			if !sameValue(la, lb) {
+				leaves = append(leaves, pathChangeFromLeaf(leafChange{Path: p, Before: la, After: lb}, false))
+			}
+			if err := collectSharedDiff(bs, sa, sb, p, &leaves, &delTrees, &addTrees); err != nil {
+				return err
+			}
+		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
+
+	// Match identical deleted and added subtrees level by level, streaming their leaves directly
+	// as PathRenamed without retaining them in memory or passing them through copies.TrackAt.
+	for len(delTrees) > 0 && len(addTrees) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sort.Slice(delTrees, func(i, j int) bool { return delTrees[i].path < delTrees[j].path })
+		sort.Slice(addTrees, func(i, j int) bool { return addTrees[i].path < addTrees[j].path })
+		byID := make(map[encoding.ID][]int, len(delTrees))
+		for i, dt := range delTrees {
+			byID[dt.id] = append(byID[dt.id], i)
+		}
+		delUsed := make([]bool, len(delTrees))
+		addUsed := make([]bool, len(addTrees))
+		for ai, at := range addTrees {
+			cands := byID[at.id]
+			if len(cands) == 0 {
+				continue
+			}
+			base := path.Base(at.path)
+			pick := -1
+			for _, di := range cands {
+				if delUsed[di] {
+					continue
+				}
+				if path.Base(delTrees[di].path) == base {
+					pick = di
+					break
+				}
+				if pick < 0 {
+					pick = di
+				}
+			}
+			if pick < 0 {
+				continue
+			}
+			delUsed[pick] = true
+			addUsed[ai] = true
+			oldDir, newDir := delTrees[pick].path, at.path
+			if err := diffTreesStreaming(bs, encoding.EmptyTreeID, at.id, "", func(l leafChange) error {
+				c := PathChange{
+					Kind:    PathRenamed,
+					Path:    joinPath(newDir, l.Path),
+					OldPath: joinPath(oldDir, l.Path),
+				}
+				if !pathsOnly && l.After != nil {
+					c.Before = &BrowseValue{TreeValue: *l.After}
+					c.After = &BrowseValue{TreeValue: *l.After}
+				}
+				return em.push(c)
+			}); err != nil {
+				return err
+			}
+		}
+		var remDel, remAdd []namedSubtree
+		for i, dt := range delTrees {
+			if !delUsed[i] {
+				remDel = append(remDel, dt)
+			}
+		}
+		for i, at := range addTrees {
+			if !addUsed[i] {
+				remAdd = append(remAdd, at)
+			}
+		}
+		delTrees, addTrees = remDel, remAdd
+		if len(delTrees) == 0 || len(addTrees) == 0 || len(leaves)+len(delTrees)+len(addTrees) >= maxRenameExpand {
+			break
+		}
+		var err error
+		if delTrees, err = expandSubtreeLevel(bs, delTrees, false, &leaves); err != nil {
+			return err
+		}
+		if addTrees, err = expandSubtreeLevel(bs, addTrees, true, &leaves); err != nil {
+			return err
+		}
+	}
+
+	// Only expand remaining one-sided subtrees into leaves if the opposite side has candidates
+	// that could pair with them, and stay within maxRenameExpand.
+	hasAdd, hasDelOrMod := false, false
+	for _, l := range leaves {
+		switch l.Kind {
+		case PathAdded:
+			hasAdd = true
+		case PathDeleted, PathModified:
+			hasDelOrMod = true
+		}
+	}
+	for len(delTrees) > 0 && hasAdd && len(leaves) < maxRenameExpand {
+		var err error
+		if delTrees, err = expandSubtreeLevel(bs, delTrees, false, &leaves); err != nil {
+			return err
+		}
+	}
+	for len(addTrees) > 0 && hasDelOrMod && len(leaves) < maxRenameExpand {
+		var err error
+		if addTrees, err = expandSubtreeLevel(bs, addTrees, true, &leaves); err != nil {
+			return err
+		}
+	}
+
+	// Stream any unexpanded one-sided subtrees directly as deletions/additions.
+	for _, dt := range delTrees {
+		if err := diffTreesStreaming(bs, dt.id, encoding.EmptyTreeID, dt.path, func(l leafChange) error {
+			return em.push(pathChangeFromLeaf(l, pathsOnly))
+		}); err != nil {
+			return err
+		}
+	}
+	for _, at := range addTrees {
+		if err := diffTreesStreaming(bs, encoding.EmptyTreeID, at.id, at.path, func(l leafChange) error {
+			return em.push(pathChangeFromLeaf(l, pathsOnly))
+		}); err != nil {
+			return err
+		}
+	}
+	delTrees, addTrees = nil, nil
+
+	if len(leaves) == 0 {
+		return nil
+	}
+	if len(leaves) <= maxRenameExpand {
+		var err error
+		if leaves, err = s.detectRenames(ctx, repo, leaves, pct); err != nil {
+			return err
+		}
+	}
+	for _, c := range leaves {
+		if err := em.push(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // outermost drops prefixes inside another, so no path is reported twice.

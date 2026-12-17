@@ -86,6 +86,10 @@ func TestBrowseService(t *testing.T) {
 	if err != nil || len(dt.GetChanges()) != 1 || dt.GetChanges()[0].GetKind() != scmpb.PathChange_KIND_ADDED {
 		t.Fatalf("diff trees: %v, %v", dt, err)
 	}
+	sdt, err := drain(c.browse.StreamDiffTrees(alice, &scmpb.DiffTreesRequest{RepositoryId: repo, ToTree: tree[:], PathsOnly: true}))
+	if err != nil || len(sdt) != 1 || len(sdt[0].GetChanges()) != 1 || sdt[0].GetChanges()[0].GetPath() != "f" || sdt[0].GetChanges()[0].GetAfter() != nil {
+		t.Fatalf("stream diff trees paths_only: %v, %v", sdt, err)
+	}
 	fileID := rt.GetEntries()[0].GetValue().GetId()
 	df, err := c.browse.DiffFiles(alice, &scmpb.DiffFilesRequest{RepositoryId: repo, Pairs: []*scmpb.DiffFilesRequest_Pair{{NewFile: fileID}}, ContextLines: 3})
 	if err != nil || len(df.GetDiffs()) != 1 || len(df.GetDiffs()[0].GetHunks()) != 1 || string(df.GetDiffs()[0].GetHunks()[0].GetLines()[1].GetText()) != "world" {

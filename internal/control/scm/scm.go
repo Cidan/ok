@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/Cidan/ok/internal/control/db"
 	scmpb "github.com/Cidan/ok/proto/ok/scm/v1"
@@ -197,6 +199,64 @@ func (c *Client) ReadFilesAt(ctx context.Context, repo int64, commit []byte, pat
 		}
 	}
 	return out, nil
+}
+
+// ErrStop stops StreamDiffTrees early without reporting an error.
+var ErrStop = errors.New("stop")
+
+// StreamDiffTrees streams changed paths via Browse.StreamDiffTrees, falling back to unary
+// DiffTrees when the server returns codes.Unimplemented during a rolling upgrade.
+func (c *Client) StreamDiffTrees(ctx context.Context, req *scmpb.DiffTreesRequest, fn func([]*scmpb.PathChange) error) error {
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := c.Browse.StreamDiffTrees(sctx, req)
+	if err != nil {
+		if status.Code(err) == codes.Unimplemented {
+			return unaryDiffFallback(ctx, c.Browse, req, fn)
+		}
+		return err
+	}
+	first := true
+	for {
+		resp, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			if first && status.Code(err) == codes.Unimplemented {
+				return unaryDiffFallback(ctx, c.Browse, req, fn)
+			}
+			return err
+		}
+		first = false
+		if err := fn(resp.GetChanges()); err != nil {
+			if errors.Is(err, ErrStop) {
+				return nil
+			}
+			return err
+		}
+	}
+}
+
+// DiffTreesAll collects every PathChange emitted by StreamDiffTrees into one slice.
+func (c *Client) DiffTreesAll(ctx context.Context, req *scmpb.DiffTreesRequest) ([]*scmpb.PathChange, error) {
+	var out []*scmpb.PathChange
+	err := c.StreamDiffTrees(ctx, req, func(batch []*scmpb.PathChange) error {
+		out = append(out, batch...)
+		return nil
+	})
+	return out, err
+}
+
+func unaryDiffFallback(ctx context.Context, browse scmpb.BrowseClient, req *scmpb.DiffTreesRequest, fn func([]*scmpb.PathChange) error) error {
+	resp, err := browse.DiffTrees(ctx, req)
+	if err != nil {
+		return err
+	}
+	if err := fn(resp.GetChanges()); err != nil && !errors.Is(err, ErrStop) {
+		return err
+	}
+	return nil
 }
 
 // PathEscape escapes each segment of a slash-separated path for a URL.

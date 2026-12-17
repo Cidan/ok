@@ -4,6 +4,8 @@ package changes
 
 import (
 	"context"
+	"errors"
+	"io"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -27,29 +29,59 @@ func Files(ctx context.Context, browse scmpb.BrowseClient, repo int64, base, com
 	if err != nil {
 		return nil, err
 	}
-	resp, err := browse.DiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to,
-		DetectRenames: true, RenameSimilarityPercent: renameSimilarity})
+	req := &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to,
+		DetectRenames: true, RenameSimilarityPercent: renameSimilarity, PathsOnly: true}
+	files := []workflow.ChangedFile{}
+	add := func(batch []*scmpb.PathChange) {
+		for _, c := range batch {
+			cf := workflow.ChangedFile{Path: c.GetPath()}
+			switch c.GetKind() {
+			case scmpb.PathChange_KIND_ADDED:
+				cf.Status = workflow.Added
+			case scmpb.PathChange_KIND_DELETED:
+				cf.Status = workflow.Deleted
+			case scmpb.PathChange_KIND_RENAMED:
+				cf.Status, cf.OldPath = workflow.Renamed, c.GetOldPath()
+			case scmpb.PathChange_KIND_COPIED:
+				cf.Status, cf.OldPath = workflow.Copied, c.GetOldPath()
+			default:
+				cf.Status = workflow.Modified
+			}
+			files = append(files, cf)
+		}
+	}
+	stream, err := browse.StreamDiffTrees(ctx, req)
 	if err != nil {
+		if status.Code(err) == codes.Unimplemented {
+			resp, uerr := browse.DiffTrees(ctx, req)
+			if uerr != nil {
+				return nil, uerr
+			}
+			add(resp.GetChanges())
+			return files, nil
+		}
 		return nil, err
 	}
-	files := []workflow.ChangedFile{}
-	for _, c := range resp.GetChanges() {
-		cf := workflow.ChangedFile{Path: c.GetPath()}
-		switch c.GetKind() {
-		case scmpb.PathChange_KIND_ADDED:
-			cf.Status = workflow.Added
-		case scmpb.PathChange_KIND_DELETED:
-			cf.Status = workflow.Deleted
-		case scmpb.PathChange_KIND_RENAMED:
-			cf.Status, cf.OldPath = workflow.Renamed, c.GetOldPath()
-		case scmpb.PathChange_KIND_COPIED:
-			cf.Status, cf.OldPath = workflow.Copied, c.GetOldPath()
-		default:
-			cf.Status = workflow.Modified
+	first := true
+	for {
+		resp, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return files, nil
 		}
-		files = append(files, cf)
+		if err != nil {
+			if first && status.Code(err) == codes.Unimplemented {
+				resp, uerr := browse.DiffTrees(ctx, req)
+				if uerr != nil {
+					return nil, uerr
+				}
+				add(resp.GetChanges())
+				return files, nil
+			}
+			return nil, err
+		}
+		first = false
+		add(resp.GetChanges())
 	}
-	return files, nil
 }
 
 // tree is a commit's root tree; the root commit's is the empty tree (nil).

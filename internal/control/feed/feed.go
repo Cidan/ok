@@ -370,17 +370,18 @@ func (f *Follower) editsOwners(ctx context.Context, repo int64, moved *scmpb.Hea
 	if err != nil {
 		return false, err
 	}
-	resp, err := f.scm.Browse.DiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to})
-	if err != nil {
-		return false, err
-	}
-	for _, c := range resp.GetChanges() {
-		if owners.IsOwnersFile(c.GetPath()) || c.GetPath() == workflow.SettingsFile || c.GetOldPath() == workflow.SettingsFile ||
-			(dir != "" && (strings.HasPrefix(c.GetPath(), dir+"/") || strings.HasPrefix(c.GetOldPath(), dir+"/"))) {
-			return true, nil
+	edited := false
+	err = f.scm.StreamDiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to, PathsOnly: true}, func(batch []*scmpb.PathChange) error {
+		for _, c := range batch {
+			if owners.IsOwnersFile(c.GetPath()) || c.GetPath() == workflow.SettingsFile || c.GetOldPath() == workflow.SettingsFile ||
+				(dir != "" && (strings.HasPrefix(c.GetPath(), dir+"/") || strings.HasPrefix(c.GetOldPath(), dir+"/"))) {
+				edited = true
+				return scm.ErrStop
+			}
 		}
-	}
-	return false, nil
+		return nil
+	})
+	return edited, err
 }
 
 // approvalStep re-derives a CL's approval once the transaction that enqueued its job committed: the
@@ -478,15 +479,28 @@ func (f *Follower) movedSubjects(ctx context.Context, repo int64, old, new []byt
 	if err != nil {
 		return nil, err
 	}
-	resp, err := f.scm.Browse.DiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to})
-	if err != nil {
-		return nil, err
-	}
 	treeDir, err := f.review.TreeDir(ctx, repo, new)
 	if err != nil {
 		return nil, err
 	}
-	return append(subjects, changedSubjects(repo, resp.GetChanges(), treeDir)...), nil
+	paths := map[string]bool{}
+	governs := false
+	if err := f.scm.StreamDiffTrees(ctx, &scmpb.DiffTreesRequest{RepositoryId: repo, FromTree: from, ToTree: to, PathsOnly: true}, func(batch []*scmpb.PathChange) error {
+		if addChangedPaths(paths, batch, treeDir) {
+			governs = true
+			return scm.ErrStop
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if governs {
+		return append(subjects, wait.GoverningSubject(repo)), nil
+	}
+	for p := range paths {
+		subjects = append(subjects, wait.PathSubject(repo, p))
+	}
+	return subjects, nil
 }
 
 // changedSubjects are the subjects of a move of main that made changes: each path it changed and
@@ -494,18 +508,7 @@ func (f *Follower) movedSubjects(ctx context.Context, repo int64, old, new []byt
 // treeDir is the groups-and-ACLs tree's ("" for none) — or more than maxMovedPaths.
 func changedSubjects(repo int64, changes []*scmpb.PathChange, treeDir string) []string {
 	paths := map[string]bool{}
-	for _, c := range changes {
-		for _, p := range []string{c.GetPath(), c.GetOldPath()} {
-			if p == "" {
-				continue
-			}
-			if review.Governs(p, treeDir) {
-				return []string{wait.GoverningSubject(repo)}
-			}
-			paths[p], paths[review.DirOf(p)] = true, true
-		}
-	}
-	if len(paths) > maxMovedPaths {
+	if addChangedPaths(paths, changes, treeDir) {
 		return []string{wait.GoverningSubject(repo)}
 	}
 	out := make([]string, 0, len(paths))
@@ -513,4 +516,22 @@ func changedSubjects(repo int64, changes []*scmpb.PathChange, treeDir string) []
 		out = append(out, wait.PathSubject(repo, p))
 	}
 	return out
+}
+
+func addChangedPaths(paths map[string]bool, changes []*scmpb.PathChange, treeDir string) bool {
+	for _, c := range changes {
+		for _, p := range []string{c.GetPath(), c.GetOldPath()} {
+			if p == "" {
+				continue
+			}
+			if review.Governs(p, treeDir) {
+				return true
+			}
+			paths[p], paths[review.DirOf(p)] = true, true
+			if len(paths) > maxMovedPaths {
+				return true
+			}
+		}
+	}
+	return false
 }

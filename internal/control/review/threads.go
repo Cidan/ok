@@ -101,13 +101,9 @@ func (b *browseDiffer) changes(from, to string) ([]*scmpb.PathChange, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := b.scm.Browse.DiffTrees(b.ctx, &scmpb.DiffTreesRequest{
+	return b.scm.DiffTreesAll(b.ctx, &scmpb.DiffTreesRequest{
 		RepositoryId: b.repo, FromTree: ft, ToTree: tt, DetectRenames: true, RenameSimilarityPercent: RenameSimilarity,
 	})
-	if err != nil {
-		return nil, err
-	}
-	return resp.GetChanges(), nil
 }
 
 // fileChange is how porting sees one path change: a copy is an addition (its source

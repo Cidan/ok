@@ -234,43 +234,69 @@ func (t treeReader) writeTree(*encoding.Tree) (encoding.ID, error) {
 	return encoding.ID{}, errors.New("browse never writes trees")
 }
 
-// fill completes values with file sizes and symlink targets, in two queries.
+// fileFillBatch caps how many distinct file IDs fill resolves against the content index per call.
+const fileFillBatch = 4096
+
+// fill completes values with file sizes and symlink targets, deduplicated and batched.
 func (s *Store) fill(ctx context.Context, repo int64, vals []*BrowseValue) error {
+	if len(vals) == 0 {
+		return nil
+	}
 	var files, links []encoding.ID
+	seenFiles := map[encoding.ID]struct{}{}
+	seenLinks := map[encoding.ID]struct{}{}
 	for _, v := range vals {
 		switch v.Kind {
 		case encoding.TreeValueFile:
-			files = append(files, v.ID)
-		case encoding.TreeValueSymlink:
-			links = append(links, v.ID)
-		}
-	}
-	sizes := map[encoding.ID]uint64{}
-	if len(files) > 0 {
-		var err error
-		if sizes, err = s.fileSizes(ctx, repo, files); err != nil {
-			return err
-		}
-	}
-	targets := map[encoding.ID]string{}
-	if len(links) > 0 {
-		refs := make([]ObjectRef, len(links))
-		for i, id := range links {
-			refs[i] = ObjectRef{Kind: encoding.KindSymlink, ID: id}
-		}
-		res, err := s.ReadObjects(ctx, repo, refs)
-		if err != nil {
-			return err
-		}
-		for i, r := range res {
-			if !r.Found {
-				return notFound("symlink %s", links[i])
+			if _, ok := seenFiles[v.ID]; !ok {
+				seenFiles[v.ID] = struct{}{}
+				files = append(files, v.ID)
 			}
-			o, err := decodeStored(encoding.KindSymlink, links[i], r.Body)
+		case encoding.TreeValueSymlink:
+			if _, ok := seenLinks[v.ID]; !ok {
+				seenLinks[v.ID] = struct{}{}
+				links = append(links, v.ID)
+			}
+		}
+	}
+	seenFiles, seenLinks = nil, nil
+	var sizes map[encoding.ID]uint64
+	if len(files) > 0 {
+		sizes = make(map[encoding.ID]uint64, len(files))
+		for start := 0; start < len(files); start += fileFillBatch {
+			batch := files[start:min(start+fileFillBatch, len(files))]
+			part, err := s.fileSizes(ctx, repo, batch)
 			if err != nil {
 				return err
 			}
-			targets[links[i]] = o.(*encoding.Symlink).Target
+			for id, n := range part {
+				sizes[id] = n
+			}
+		}
+	}
+	var targets map[encoding.ID]string
+	if len(links) > 0 {
+		targets = make(map[encoding.ID]string, len(links))
+		for start := 0; start < len(links); start += treeBatch {
+			batch := links[start:min(start+treeBatch, len(links))]
+			refs := make([]ObjectRef, len(batch))
+			for i, id := range batch {
+				refs[i] = ObjectRef{Kind: encoding.KindSymlink, ID: id}
+			}
+			res, err := s.ReadObjects(ctx, repo, refs)
+			if err != nil {
+				return err
+			}
+			for i, r := range res {
+				if !r.Found {
+					return notFound("symlink %s", batch[i])
+				}
+				o, err := decodeStored(encoding.KindSymlink, batch[i], r.Body)
+				if err != nil {
+					return err
+				}
+				targets[batch[i]] = o.(*encoding.Symlink).Target
+			}
 		}
 	}
 	for _, v := range vals {

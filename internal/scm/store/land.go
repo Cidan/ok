@@ -331,14 +331,15 @@ var errStaleLanding = errors.New("a CL changed since its landing was planned")
 
 // landStep is one CL of a landing, as its plan computed it.
 type landStep struct {
-	cl     *ChangeList
-	ps     Patchset
-	id     encoding.ID
-	commit *encoding.Commit // new: to write
-	gen    int64
-	parent encoding.ID
-	actor  string
-	// paths are its path history (changedPaths), written in the landing's transaction unless
+	cl               *ChangeList
+	ps               Patchset
+	id               encoding.ID
+	commit           *encoding.Commit // new: to write
+	gen              int64
+	parent           encoding.ID
+	fromTree, toTree encoding.ID
+	actor            string
+	// paths are its path history, written in the landing's transaction unless
 	// spill, when compaction writes them after it (finishPathIndexes).
 	paths []string
 	spill bool
@@ -449,6 +450,7 @@ func (s *Store) planLanding(ctx context.Context, q *txn, repo int64, items []Lan
 	at := time.Now()
 	running := head
 	inCall := map[int64]bool{}
+	left := s.landingPaths
 	for i, it := range items {
 		c, ok := cls[it.Number]
 		if !ok {
@@ -494,23 +496,26 @@ func (s *Store) planLanding(ctx context.Context, q *txn, repo int64, items []Lan
 				return nil, err
 			}
 		}
-		from, _, err := lc.tree(running)
+		paths, from, to, spill, err := changedPathsBounded(lc, ts, running, id, left)
 		if err != nil {
 			return nil, err
 		}
-		to, _, err := lc.tree(id)
-		if err != nil {
-			return nil, err
+		if spill {
+			left = 0
+		} else {
+			left -= len(paths)
 		}
-		paths, err := changedPaths(ts, from, to)
-		if err != nil {
-			return nil, err
+		lockPaths := paths
+		if spill && len(locks) > 0 {
+			if lockPaths, err = changedLockPaths(ts, from, to, locks); err != nil {
+				return nil, err
+			}
 		}
-		if err := lockedPaths(locks, c.Number, c.Author, paths, at); err != nil {
+		if err := lockedPaths(locks, c.Number, c.Author, lockPaths, at); err != nil {
 			return nil, err
 		}
 		plan.steps = append(plan.steps, landStep{cl: c, ps: ps, id: id, commit: commit, gen: runningGen + 1, parent: running,
-			actor: actors[i], paths: paths})
+			fromTree: from, toTree: to, actor: actors[i], paths: paths, spill: spill})
 		inCall[c.Number] = true
 		running, runningGen = id, runningGen+1
 	}
@@ -554,8 +559,9 @@ func (s *Store) budgetLanding(plan *landPlan) error {
 	}
 	for i := range plan.steps {
 		st := &plan.steps[i]
-		if len(st.paths) > left {
+		if st.spill || len(st.paths) > left {
 			st.spill = true
+			st.paths = nil
 			left = 0
 			continue
 		}
@@ -612,10 +618,16 @@ func (s *Store) writeLanding(ctx context.Context, repo int64, numbers []int64, p
 		}
 		now := time.Now()
 		for _, st := range plan.steps {
-			if err := lockedPaths(locks, st.cl.Number, st.cl.Author, st.paths, now); err != nil {
+			lockPaths := st.paths
+			if st.spill && len(locks) > 0 {
+				if lockPaths, err = changedLockPaths(plan.ts, st.fromTree, st.toTree, locks); err != nil {
+					return err
+				}
+			}
+			if err := lockedPaths(locks, st.cl.Number, st.cl.Author, lockPaths, now); err != nil {
 				return err
 			}
-			if released := releasedLocks(locks, st.cl.Author, st.paths); len(released) > 0 {
+			if released := releasedLocks(locks, st.cl.Author, lockPaths); len(released) > 0 {
 				if _, err := tx.DeleteFileLocks(ctx, repo, released, st.cl.Author); err != nil {
 					return err
 				}
@@ -700,19 +712,63 @@ func (s *Store) writeLanding(ctx context.Context, repo int64, numbers []int64, p
 // pathBatch bounds the paths one InsertCommitPaths, and one transaction of finishPathIndexes, writes.
 const pathBatch = 10_000
 
-// changedPaths are the paths of main's history a commit records, its tree to from its parent's
-// from: each changed leaf, and every directory above one, so a directory's history is its own rows.
-func changedPaths(ts treeStore, from, to encoding.ID) ([]string, error) {
-	var paths []string
-	seen := map[string]bool{}
-	err := diffTrees(ts, from, to, "", func(ch leafChange) error {
-		for p := ch.Path; p != "." && !seen[p]; p = path.Dir(p) {
-			seen[p] = true
+// errPathBudget stops a diff once a step exceeds its remaining inline path history budget.
+var errPathBudget = errors.New("path budget exceeded")
+
+// changedPathsBounded collects up to limit changed paths (each leaf and every ancestor directory)
+// between parent and id, returning spill=true and nil paths as soon as the count exceeds limit.
+func changedPathsBounded(lc *landCommits, ts treeStore, parent, id encoding.ID, limit int) (paths []string, from, to encoding.ID, spill bool, err error) {
+	from, _, err = lc.tree(parent)
+	if err != nil {
+		return nil, encoding.ID{}, encoding.ID{}, false, err
+	}
+	to, _, err = lc.tree(id)
+	if err != nil {
+		return nil, encoding.ID{}, encoding.ID{}, false, err
+	}
+	if from == to {
+		return nil, from, to, false, nil
+	}
+	seen := map[string]struct{}{}
+	err = diffTreesStreaming(ts, from, to, "", func(ch leafChange) error {
+		for p := ch.Path; p != "."; p = path.Dir(p) {
+			if _, ok := seen[p]; ok {
+				break
+			}
+			seen[p] = struct{}{}
+			if len(seen) > limit {
+				return errPathBudget
+			}
 			paths = append(paths, p)
 		}
 		return nil
 	})
-	return paths, err
+	if errors.Is(err, errPathBudget) {
+		return nil, from, to, true, nil
+	}
+	if err != nil {
+		return nil, encoding.ID{}, encoding.ID{}, false, err
+	}
+	return paths, from, to, false, nil
+}
+
+// changedLockPaths returns the subset of locks' paths that differ between from and to, probing
+// each locked path individually in O(depth).
+func changedLockPaths(ts treeStore, from, to encoding.ID, locks map[string]backend.FileLock) ([]string, error) {
+	pp := &pendingPathIndex{ts: ts}
+	m := pathMark{parentTree: from, tree: to}
+	var out []string
+	for p := range locks {
+		hit, err := pp.changed(m, p)
+		if err != nil {
+			return nil, err
+		}
+		if hit {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // finishPathIndexes writes the path history of each landing that left it (path_index), a
@@ -724,17 +780,42 @@ func (s *Store) finishPathIndexes(ctx context.Context, repo int64) error {
 		return err
 	}
 	for _, m := range pending.marks {
-		paths, err := changedPaths(pending.ts, m.parentTree, m.tree)
-		if err != nil {
-			return err
-		}
-		for start := 0; start < len(paths); start += pathBatch {
-			batch := paths[start:min(start+pathBatch, len(paths))]
+		var (
+			batch   []string
+			lastDir string
+		)
+		flush := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
 			if err := s.inTx(ctx, func(ctx context.Context, tx *txn) error {
 				return tx.InsertCommitPaths(ctx, repo, []backend.CommitPaths{{Generation: m.Generation, Commit: m.Commit, Paths: batch}})
 			}); err != nil {
 				return err
 			}
+			batch = batch[:0]
+			return nil
+		}
+		if err := diffTreesStreaming(pending.ts, m.parentTree, m.tree, "", func(ch leafChange) error {
+			if dir := path.Dir(ch.Path); dir != "." && dir != lastDir {
+				for p := dir; p != "."; p = path.Dir(p) {
+					if lastDir == p || strings.HasPrefix(lastDir, p+"/") {
+						break
+					}
+					batch = append(batch, p)
+				}
+				lastDir = dir
+			}
+			batch = append(batch, ch.Path)
+			if len(batch) >= pathBatch {
+				return flush()
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := flush(); err != nil {
+			return err
 		}
 		if err := s.inTx(ctx, func(ctx context.Context, tx *txn) error { return tx.DeletePathIndex(ctx, repo, m.Generation) }); err != nil {
 			return err
@@ -831,7 +912,7 @@ func (s *Store) PrepareCandidate(ctx context.Context, repo, number int64, patchs
 			if err != nil {
 				return err
 			}
-			paths, err := changedPaths(ts, from, to)
+			paths, err := changedLockPaths(ts, from, to, locks)
 			if err != nil {
 				return err
 			}

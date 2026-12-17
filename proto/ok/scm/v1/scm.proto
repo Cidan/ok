@@ -988,6 +988,9 @@ service Browse {
   // path's value and the head of each file, or that the commit has nothing there.
   rpc ReadFilesAt(ReadFilesAtRequest) returns (stream ReadFilesAtResponse);
   rpc DiffTrees(DiffTreesRequest) returns (DiffTreesResponse);
+  // StreamDiffTrees is DiffTrees streamed in bounded batches so very large diffs and directory
+  // renames do not exceed gRPC's message size limit or retain all entries in memory at once.
+  rpc StreamDiffTrees(DiffTreesRequest) returns (stream DiffTreesResponse);
   rpc DiffFiles(DiffFilesRequest) returns (DiffFilesResponse);
   rpc Annotate(AnnotateRequest) returns (AnnotateResponse);
   rpc IsAncestor(IsAncestorRequest) returns (IsAncestorResponse);
@@ -1141,6 +1144,7 @@ message DiffTreesRequest {
   repeated string path_prefixes = 4;
   bool detect_renames = 5;  // by copy history, then content similarity
   int32 rename_similarity_percent = 6;
+  bool paths_only = 7;  // omit before/after metadata and skip file size and symlink reads
 }
 message PathChange {
   enum Kind {

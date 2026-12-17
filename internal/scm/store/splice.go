@@ -342,6 +342,174 @@ type leafChange struct {
 	Before, After *encoding.TreeValue
 }
 
+// streamingTreeCacheMax caps decoded trees kept in memory by boundedTreeStore so large
+// streaming diffs stay bounded in memory while still batch-reading wide directories.
+const streamingTreeCacheMax = 4096
+
+type boundedTreeStore struct {
+	treeStore
+	cache map[encoding.ID]*encoding.Tree
+}
+
+func newBoundedTreeStore(ts treeStore) *boundedTreeStore {
+	return &boundedTreeStore{
+		treeStore: ts,
+		cache:     map[encoding.ID]*encoding.Tree{encoding.EmptyTreeID: {}},
+	}
+}
+
+func (b *boundedTreeStore) readTree(id encoding.ID) (*encoding.Tree, error) {
+	if t, ok := b.cache[id]; ok {
+		return t, nil
+	}
+	return b.treeStore.readTree(id)
+}
+
+func (b *boundedTreeStore) largeDiff(a, c encoding.ID) (*encoding.Tree, *encoding.Tree, bool, error) {
+	if d, ok := b.treeStore.(largeTreeDiffer); ok {
+		return d.largeDiff(a, c)
+	}
+	return nil, nil, false, nil
+}
+
+func (b *boundedTreeStore) lookupLarge(tree encoding.ID, name string) (*encoding.TreeValue, bool, error) {
+	if _, ok := b.cache[tree]; ok {
+		return nil, false, nil
+	}
+	if l, ok := b.treeStore.(largeTreeLooker); ok {
+		return l.lookupLarge(tree, name)
+	}
+	return nil, false, nil
+}
+
+// prefetchPairs batch-reads missing non-large-pair trees referenced by pairs into b.cache,
+// clearing b.cache whenever adding a batch would exceed streamingTreeCacheMax (active frames
+// retain their own *encoding.Tree pointers on the stack).
+func (b *boundedTreeStore) prefetchPairs(pairs [][2]encoding.ID) error {
+	bt, ok := b.treeStore.(treeBatcher)
+	if !ok || len(pairs) == 0 {
+		return nil
+	}
+	var want []encoding.ID
+	asked := map[encoding.ID]struct{}{}
+	for _, p := range pairs {
+		for _, id := range p {
+			if _, ok := b.cache[id]; ok {
+				continue
+			}
+			if _, ok := asked[id]; ok {
+				continue
+			}
+			asked[id] = struct{}{}
+			want = append(want, id)
+		}
+	}
+	if len(want) == 0 {
+		return nil
+	}
+	if d, ok := b.treeStore.(largeTreeFinder); ok {
+		large, err := d.largeOf(want)
+		if err != nil {
+			return err
+		}
+		if len(large) > 0 {
+			pairs = slices.DeleteFunc(slices.Clone(pairs), func(p [2]encoding.ID) bool { return large[p[0]] && large[p[1]] })
+			want = slices.DeleteFunc(want, func(id encoding.ID) bool {
+				return large[id] && !slices.ContainsFunc(pairs, func(p [2]encoding.ID) bool { return p[0] == id || p[1] == id })
+			})
+		}
+	}
+	for start := 0; start < len(want); start += treeBatch {
+		batch := want[start:min(start+treeBatch, len(want))]
+		read, err := bt.readTrees(batch)
+		if err != nil {
+			return err
+		}
+		if len(b.cache)+len(read) > streamingTreeCacheMax {
+			clear(b.cache)
+			b.cache[encoding.EmptyTreeID] = &encoding.Tree{}
+		}
+		for id, t := range read {
+			b.cache[id] = t
+		}
+	}
+	return nil
+}
+
+// diffTreesStreaming is diffTrees without prefetching the entire differing tree upfront; it
+// batch-reads each directory's differing child subtrees into a bounded cache and streams leaves
+// depth-first so callers can stop early or process millions of changes in bounded memory.
+func diffTreesStreaming(ts treeStore, a, b encoding.ID, dir string, emit func(leafChange) error) error {
+	if a == b {
+		return nil
+	}
+	bs, ok := ts.(*boundedTreeStore)
+	if !ok {
+		bs = newBoundedTreeStore(ts)
+	}
+	if err := bs.prefetchPairs([][2]encoding.ID{{a, b}}); err != nil {
+		return err
+	}
+	return walkDiffBounded(bs, a, b, dir, emit)
+}
+
+func walkDiffBounded(bs *boundedTreeStore, a, b encoding.ID, dir string, emit func(leafChange) error) error {
+	if a == b {
+		return nil
+	}
+	ta, tb, large, err := bs.largeDiff(a, b)
+	if err != nil {
+		return err
+	}
+	if !large {
+		if ta, err = bs.readTree(a); err != nil {
+			return err
+		}
+		if tb, err = bs.readTree(b); err != nil {
+			return err
+		}
+	}
+	ea, eb := entries(ta), entries(tb)
+	ns := names(ta, tb)
+	var childPairs [][2]encoding.ID
+	for _, name := range ns {
+		va, vb := ea[name], eb[name]
+		if sameValue(va, vb) {
+			continue
+		}
+		_, sa := split(va)
+		_, sb := split(vb)
+		if sa != sb {
+			childPairs = append(childPairs, [2]encoding.ID{sa, sb})
+		}
+	}
+	if len(childPairs) > 0 && len(childPairs) <= streamingTreeCacheMax {
+		if err := bs.prefetchPairs(childPairs); err != nil {
+			return err
+		}
+	}
+	for _, name := range ns {
+		va, vb := ea[name], eb[name]
+		if sameValue(va, vb) {
+			continue
+		}
+		p := joinPath(dir, name)
+		la, sa := split(va)
+		lb, sb := split(vb)
+		if !sameValue(la, lb) {
+			if err := emit(leafChange{Path: p, Before: la, After: lb}); err != nil {
+				return err
+			}
+		}
+		if sa != sb {
+			if err := walkDiffBounded(bs, sa, sb, p, emit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // diffTrees reports every leaf path whose value differs between trees a and b, in path
 // order, descending only into subtrees whose IDs differ. A path that changes between a
 // leaf and a directory reports the leaf's removal or addition and the directory's leaves.

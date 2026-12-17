@@ -62,6 +62,7 @@ var actions = map[string]authz.Action{
 	"/ok.scm.v1.Browse/ReadFileAt":             authz.ReadCode,
 	"/ok.scm.v1.Browse/ReadFilesAt":            authz.ReadCode,
 	"/ok.scm.v1.Browse/DiffTrees":              authz.ReadCode,
+	"/ok.scm.v1.Browse/StreamDiffTrees":        authz.ReadCode,
 	"/ok.scm.v1.Browse/DiffFiles":              authz.ReadCode,
 	"/ok.scm.v1.Browse/Annotate":               authz.ReadCode,
 	"/ok.scm.v1.Browse/IsAncestor":             authz.ReadCode,

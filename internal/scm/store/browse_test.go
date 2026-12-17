@@ -604,3 +604,100 @@ func TestReadFilesAt(t *testing.T) {
 		t.Fatal("an unknown commit read")
 	}
 }
+
+func TestStreamDiffTrees(t *testing.T) {
+	ctx := context.Background()
+	e := newCLEnv(t)
+	b := newBuilder(t)
+	f1 := b.file([]byte("one"))
+	f2 := b.file([]byte("two"))
+	f3 := b.file([]byte("three"))
+	f4 := b.file([]byte("four"))
+	f5 := b.file([]byte("five"))
+	sub := b.tree(fileEntry("x.txt", f1), fileEntry("y.txt", f2))
+	keep := b.tree(fileEntry("k.txt", f3))
+	t1 := b.tree(treeEntry("src", b.tree(treeEntry("sub", sub), treeEntry("keep", keep))), fileEntry("top.txt", f1))
+	t2 := b.tree(treeEntry("upstream", b.tree(treeEntry("sub", sub), treeEntry("keep", keep))), fileEntry("top.txt", f4))
+	t3 := b.tree(treeEntry("upstream", b.tree(treeEntry("sub", sub), treeEntry("keep", b.tree(fileEntry("k.txt", f5))))), fileEntry("top.txt", f4))
+	mustPublish(t, e.s, e.repo, alice, b, nil)
+
+	// Without rename detection and with PathsOnly, Before/After are omitted and all leaves stream.
+	var noRenames []PathChange
+	err := e.s.StreamDiffTrees(ctx, e.repo, t1, t2, DiffTreesOptions{PathsOnly: true}, func(batch []PathChange) error {
+		for _, c := range batch {
+			if c.Before != nil || c.After != nil {
+				t.Errorf("PathsOnly change %s carried Before/After", c.Path)
+			}
+		}
+		noRenames = append(noRenames, batch...)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamDiffTrees PathsOnly: %v", err)
+	}
+	if len(noRenames) != 7 {
+		t.Fatalf("PathsOnly count = %d, want 7 (3 deleted, 3 added, 1 modified)", len(noRenames))
+	}
+
+	// With rename detection, an identical moved subtree streams as PathRenamed (both paths_only and full).
+	renamed, err := e.s.DiffTrees(ctx, e.repo, t1, t2, nil, true, 0)
+	if err != nil {
+		t.Fatalf("DiffTrees identical subtree rename: %v", err)
+	}
+	want := []string{
+		"M top.txt",
+		"R upstream/keep/k.txt <- src/keep/k.txt",
+		"R upstream/sub/x.txt <- src/sub/x.txt",
+		"R upstream/sub/y.txt <- src/sub/y.txt",
+	}
+	var got []string
+	for _, c := range renamed {
+		switch c.Kind {
+		case PathModified:
+			got = append(got, "M "+c.Path)
+		case PathRenamed:
+			got = append(got, "R "+c.Path+" <- "+c.OldPath)
+			if c.Before == nil || c.After == nil || c.Before.Size == 0 || c.Before.Size != c.After.Size {
+				t.Errorf("rename %s missing filled size: %+v %+v", c.Path, c.Before, c.After)
+			}
+		default:
+			t.Errorf("unexpected change %+v", c)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+
+	// Partial subtree rename: src/sub is identical (matched by TreeID), src/keep/k.txt was edited.
+	partial, err := e.s.DiffTrees(ctx, e.repo, t1, t3, nil, true, 100)
+	if err != nil {
+		t.Fatalf("DiffTrees partial subtree rename: %v", err)
+	}
+	wantPartial := map[string]bool{
+		"R upstream/sub/x.txt <- src/sub/x.txt": true,
+		"R upstream/sub/y.txt <- src/sub/y.txt": true,
+		"D src/keep/k.txt":                      true,
+		"A upstream/keep/k.txt":                 true,
+		"M top.txt":                             true,
+	}
+	gotPartial := map[string]bool{}
+	for _, c := range partial {
+		switch c.Kind {
+		case PathRenamed:
+			gotPartial["R "+c.Path+" <- "+c.OldPath] = true
+		case PathDeleted:
+			gotPartial["D "+c.Path] = true
+		case PathAdded:
+			gotPartial["A "+c.Path] = true
+		case PathModified:
+			gotPartial["M "+c.Path] = true
+		case PathCopied:
+			gotPartial["C "+c.Path+" <- "+c.OldPath] = true
+		default:
+			t.Errorf("unexpected partial change %+v", c)
+		}
+	}
+	if !reflect.DeepEqual(gotPartial, wantPartial) {
+		t.Fatalf("partial = %v, want %v", gotPartial, wantPartial)
+	}
+}
