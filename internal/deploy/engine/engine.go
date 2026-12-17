@@ -167,6 +167,8 @@ type Engine struct {
 	// the repositories whose plans do.
 	waiting, unplannable map[int64]bool
 	wg                   sync.WaitGroup
+	stopOnce             sync.Once
+	stop                 chan struct{}
 	// holder names this replica's leases on keyed work (internal/work).
 	holder string
 }
@@ -179,7 +181,7 @@ func New(cfg Config) *Engine {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Engine{cfg: cfg, migrating: map[int64]bool{}, waiting: map[int64]bool{}, unplannable: map[int64]bool{}, holder: work.NewHolder()}
+	return &Engine{cfg: cfg, migrating: map[int64]bool{}, waiting: map[int64]bool{}, unplannable: map[int64]bool{}, stop: make(chan struct{}), holder: work.NewHolder()}
 }
 
 // cluster is where a repository deploys.
@@ -212,6 +214,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		wg.Go(func() { r.Run(ctx) })
 	}
 	wg.Wait()
+	e.stopOnce.Do(func() { close(e.stop) })
 	e.wg.Wait()
 	return nil
 }
@@ -733,9 +736,7 @@ func (e *Engine) migrate(ctx context.Context, d *store.Deployment, release func(
 			defer e.wg.Done()
 			// Its next step, once the lock is let go and it is no longer under way here.
 			defer func() {
-				if err := e.cfg.Store.Work().Mark(context.WithoutCancel(ctx), store.StepKind(d), d.ID); err != nil {
-					e.cfg.Log.Warn("deploy: marking a deployment's step after its migration", "deployment", d.ID, "err", err)
-				}
+				e.markAfterMigration(store.StepKind(d), d.ID, e.cfg.Store.Work().Mark)
 			}()
 			defer release()
 			defer func() {
@@ -750,6 +751,28 @@ func (e *Engine) migrate(ctx context.Context, d *store.Deployment, release func(
 		return true, nil
 	}
 	return false, e.cfg.Store.SetStage(ctx, d.ID, store.Roll)
+}
+
+// markAfterMigration retries marking a deployment's step until it succeeds or Run stops. A single
+// failed Mark (for example, a transient queue ack timeout) would otherwise leave the deployment
+// stranded in migrate because step skips MarkAt while migrating is true.
+func (e *Engine) markAfterMigration(kind string, id int64, mark func(context.Context, string, int64) error) {
+	delay := e.look()
+	for {
+		err := mark(context.Background(), kind, id)
+		if err == nil {
+			return
+		}
+		e.cfg.Log.Warn("deploy: marking a deployment's step after its migration", "deployment", id, "err", err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-e.stop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		delay = min(delay*2, time.Minute)
+	}
 }
 
 // apply runs one migration on the checkout of the deployment's commit, and records what it did.

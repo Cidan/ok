@@ -1151,3 +1151,39 @@ func TestMigrationSecrets(t *testing.T) {
 		t.Errorf("with no ok secrets: %s\n%s", d.Status, none.log(d))
 	}
 }
+
+func TestMarkAfterMigrationRetriesAndStops(t *testing.T) {
+	en := New(Config{Look: time.Millisecond})
+	attempts := 0
+	en.markAfterMigration(store.StepWork, 42, func(_ context.Context, kind string, id int64) error {
+		attempts++
+		if kind != store.StepWork || id != 42 {
+			t.Fatalf("mark(%q, %d), want (%q, 42)", kind, id, store.StepWork)
+		}
+		if attempts < 3 {
+			return fmt.Errorf("transient queue error %d", attempts)
+		}
+		return nil
+	})
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	en2 := New(Config{Look: time.Hour})
+	first := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		en2.markAfterMigration(store.StepWork, 99, func(_ context.Context, _ string, _ int64) error {
+			close(first)
+			return fmt.Errorf("queue down")
+		})
+	}()
+	<-first
+	en2.stopOnce.Do(func() { close(en2.stop) })
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("markAfterMigration did not stop after engine stop")
+	}
+}
