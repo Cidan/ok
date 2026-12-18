@@ -3,15 +3,18 @@ package service
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/Cidan/ok/internal/scm/encoding"
 	"github.com/Cidan/ok/internal/scm/scmtest"
+	"github.com/Cidan/ok/internal/scm/store"
 	scmpb "github.com/Cidan/ok/proto/ok/scm/v1"
 )
 
@@ -251,4 +254,44 @@ func join(s []string) string {
 		out += x
 	}
 	return out
+}
+
+func TestCapRejectionProblems(t *testing.T) {
+	small := []string{"a", "b"}
+	if got := capProblems(small, maxRejectionProblemsBytes); !reflect.DeepEqual(got, small) {
+		t.Fatalf("small slice changed: %v", got)
+	}
+	many := make([]string, 200)
+	for i := range many {
+		many[i] = fmt.Sprintf("dir/sub/%03d/OWNERS: line 1: unknown owner example-%03d (%s)", i, i, strings.Repeat("x", 40))
+	}
+	err := toStatus(&store.UploadRejection{Reason: store.ReasonInvalidOwners, Message: "invalid OWNERS", Problems: many})
+	rej := uploadRejection(t, err)
+	got := rej.GetProblems()
+	if len(got) >= len(many) || len(got) < 2 {
+		t.Fatalf("expected truncated list, got %d of %d", len(got), len(many))
+	}
+	if got[0] != many[0] {
+		t.Fatalf("first problem = %q, want %q", got[0], many[0])
+	}
+	omitted := len(many) - (len(got) - 1)
+	if last := got[len(got)-1]; !strings.Contains(last, fmt.Sprintf("%d more", omitted)) {
+		t.Fatalf("last entry = %q, want omitted count %d", last, omitted)
+	}
+	raw := 0
+	for _, p := range got {
+		raw += len(p) + 4
+	}
+	if raw > maxRejectionProblemsBytes+128 {
+		t.Fatalf("raw size %d exceeds budget %d + slack", raw, maxRejectionProblemsBytes)
+	}
+	boundary := []string{strings.Repeat("a", maxRejectionProblemsBytes-1)}
+	if gotB := capProblems(boundary, maxRejectionProblemsBytes); len(gotB) != 1 || gotB[0] != boundary[0]+"..." {
+		t.Fatalf("boundary entry: %d", len(gotB))
+	}
+	huge := []string{strings.Repeat("é", 3000), "second"}
+	gotHuge := capProblems(huge, maxRejectionProblemsBytes)
+	if len(gotHuge) != 2 || !utf8.ValidString(gotHuge[0]) || !strings.HasSuffix(gotHuge[0], "...") || !strings.Contains(gotHuge[1], "1 more") {
+		t.Fatalf("huge entry: %q", gotHuge)
+	}
 }

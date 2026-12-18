@@ -9,6 +9,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"math"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -94,7 +96,7 @@ func toStatus(err error) error {
 	case errors.As(err, &rej):
 		return withDetails(codes.FailedPrecondition, rej.Error(), &scmpb.PublishRejection{Missing: refsOut(rej.Missing), Message: rej.Message})
 	case errors.As(err, &upload):
-		d := &scmpb.UploadRejection{Reason: scmpb.UploadRejection_Reason(upload.Reason), Message: upload.Message, Number: upload.Number, Problems: upload.Problems}
+		d := &scmpb.UploadRejection{Reason: scmpb.UploadRejection_Reason(upload.Reason), Message: upload.Message, Number: upload.Number, Problems: capProblems(upload.Problems, maxRejectionProblemsBytes)}
 		if upload.Commit != (encoding.ID{}) {
 			d.CommitId = upload.Commit[:]
 		}
@@ -128,6 +130,38 @@ func toStatus(err error) error {
 	}
 	slog.Error("ok scm: internal error", slog.Any("err", err))
 	return status.Error(codes.Internal, "internal error")
+}
+
+// maxRejectionProblemsBytes limits the raw byte sum of UploadRejection.Problems
+// carried in the base64-encoded grpc-status-details-bin HTTP/2 trailer so large
+// rejections stay below an 8 KiB SETTINGS_MAX_HEADER_LIST_SIZE instead of
+// triggering RST_STREAM(INTERNAL_ERROR).
+const maxRejectionProblemsBytes = 4096
+
+func capProblems(problems []string, budget int) []string {
+	total := 0
+	for i, p := range problems {
+		cost := len(p) + 4
+		if total+cost <= budget {
+			total += cost
+			continue
+		}
+		out := make([]string, 0, i+2)
+		out = append(out, problems[:i]...)
+		if i == 0 && budget > 0 {
+			n := min(len(p), budget)
+			for n > 0 && n < len(p) && !utf8.RuneStart(p[n]) {
+				n--
+			}
+			out = append(out, p[:n]+"...")
+			i = 1
+		}
+		if omitted := len(problems) - i; omitted > 0 {
+			out = append(out, fmt.Sprintf("... and %d more (truncated to fit gRPC status trailer)", omitted))
+		}
+		return out
+	}
+	return problems
 }
 
 // withDetails is a status carrying a rejection in its details.
