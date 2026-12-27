@@ -46,6 +46,7 @@ pub enum Command {
     Fork(ForkArgs),
     #[command(subcommand)]
     Fs(crate::fs::FsCommand),
+    Grep(crate::grep::GrepArgs),
     Lock(crate::locks::LockArgs),
     Locks(crate::locks::LocksArgs),
     #[command(subcommand)]
@@ -164,6 +165,7 @@ pub async fn run(ui: &mut Ui, command: &CommandHelper, cmd: Command) -> Result<(
         Command::Cl(args) => crate::changelists::run_cl(ui, command, args).await,
         Command::Sync(args) => crate::changelists::run_sync(ui, command, args).await,
         Command::Fs(cmd) => crate::fs::run(ui, command, cmd).await,
+        Command::Grep(args) => crate::grep::run(ui, command, args).await,
         Command::Secret(cmd) => crate::secrets::run(ui, command, cmd).await,
         Command::Lock(args) => crate::locks::run_lock(ui, command, args).await,
         Command::Unlock(args) => crate::locks::run_unlock(ui, command, args).await,
@@ -461,6 +463,7 @@ async fn workspace_repo(
         dev_principal: ok_store::client::dev_principal(endpoint),
         cache: None,
         workspace: Some(name.as_str().to_owned()),
+        search_endpoint: None,
     };
     let signer = Signer::from_settings(settings).map_err(WorkspaceInitError::from)?;
     let repo = ok_store::init_repo(settings, repo_dir, config, signer)

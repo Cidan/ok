@@ -23,6 +23,7 @@ ok-store.workspace = true
 okfs-fuse.workspace = true
 okfs-nfs.workspace = true
 prost.workspace = true
+regex.workspace = true
 serde.workspace = true
 tokio.workspace = true
 toml.workspace = true
@@ -51,4 +52,9 @@ harness = false
 [[test]]
 name = "secrets"
 path = "tests/secrets.rs"
+harness = false
+
+[[test]]
+name = "search_kernel"
+path = "tests/search_kernel.rs"
 harness = false

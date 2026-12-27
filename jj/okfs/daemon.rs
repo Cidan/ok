@@ -479,6 +479,42 @@ impl SecretStore for OkSecrets {
     }
 }
 
+/// Timeout for `SearchCandidates` inside FUSE `opendir`: fail open quickly if search is unreachable.
+const SEARCH_CANDIDATES_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Timeout for `SearchMatches` on the control socket.
+const SEARCH_MATCHES_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Server-backed candidate fetcher for transparent Linux FUSE trigram-pruned `readdir`.
+struct OkSearcher {
+    shared: Arc<Shared>,
+}
+
+impl crate::search::Searcher for OkSearcher {
+    fn candidates(
+        &self,
+        req: ok_proto::ok::search::v1::SearchCandidatesRequest,
+    ) -> io::Result<ok_proto::ok::search::v1::SearchCandidatesResponse> {
+        let Some(client) = self.shared.search_client() else {
+            return Ok(ok_proto::ok::search::v1::SearchCandidatesResponse {
+                fallback: true,
+                fallback_reason: "no search endpoint configured".into(),
+                ..Default::default()
+            });
+        };
+        shared::block(async move {
+            match tokio::time::timeout(SEARCH_CANDIDATES_TIMEOUT, client.candidates(req)).await {
+                Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(s)) => Err(status_io(s)),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ok search did not answer in time",
+                )),
+            }
+        })
+    }
+}
+
 /// The file system, read in process by the checkpointer.
 struct LocalView(Arc<Mount>);
 
@@ -821,6 +857,12 @@ impl Daemon {
         mount.use_secrets(Arc::new(OkSecrets {
             shared: shared.clone(),
         }));
+        mount.use_search(
+            reg.mount_point.clone(),
+            Arc::new(OkSearcher {
+                shared: shared.clone(),
+            }),
+        );
         let mount = Arc::new(mount);
         let loaded = started.elapsed();
         #[cfg(target_os = "macos")]
@@ -1098,6 +1140,7 @@ impl Daemon {
             dev_principal: ok_store::client::dev_principal(endpoint),
             cache: None,
             workspace: None,
+            search_endpoint: None,
         };
         let mut stores = self.stores.lock().unwrap();
         if RepoConfig::read(&store_dir).ok().as_ref() != Some(&config) {
@@ -1551,11 +1594,624 @@ impl Daemon {
                     checkpoint_id: active.lease.lock().await.latest,
                 })
             }
+            Q::Search(s) => {
+                let (active, extra_prefix) = self
+                    .active_for_search(&s.workspace_id, &s.mount_point)
+                    .await?;
+                search_workspace(&active, s, extra_prefix, conn).await?;
+                return Ok(None);
+            }
         }))
+    }
+
+    /// Resolves the target mounted workspace for control-socket `Search` either by `workspace_id`
+    /// or by matching `mount_point` (supporting subdirectories inside a mount by returning the
+    /// relative prefix).
+    async fn active_for_search(
+        &self,
+        workspace_id: &str,
+        mount_point: &str,
+    ) -> Result<(Arc<Active>, Option<String>), String> {
+        if !workspace_id.is_empty() {
+            return Ok((self.active(workspace_id).await?, None));
+        }
+        if mount_point.is_empty() {
+            return Err("search requires workspace_id or mount_point".into());
+        }
+        let target = PathBuf::from(mount_point);
+        let guard = self.active.lock().await;
+        let mut best: Option<(usize, Arc<Active>, Option<String>)> = None;
+        for a in guard.values() {
+            if let Ok(rel) = target.strip_prefix(&a.reg.mount_point) {
+                let len = a.reg.mount_point.as_os_str().len();
+                let rel_str = rel
+                    .to_str()
+                    .map(|s| s.trim_matches('/').to_owned())
+                    .filter(|s| !s.is_empty());
+                if best.as_ref().is_none_or(|(b, _, _)| len > *b) {
+                    best = Some((len, a.clone(), rel_str));
+                }
+            }
+        }
+        best.map(|(_, a, rel)| (a, rel))
+            .ok_or_else(|| format!("no mounted okfs workspace covers {mount_point}"))
     }
 }
 
 #[cfg(not(target_os = "macos"))]
+/// Serves a control-socket `Search` request by merging `ok search.SearchMatches` over the
+/// workspace's base tree with a live scan of its local dirty overlay (//docs/ok search.md).
+async fn search_workspace(
+    active: &Arc<Active>,
+    req: pb::Search,
+    extra_prefix: Option<String>,
+    conn: &mut UnixStream,
+) -> Result<(), Failure> {
+    use ok_proto::ok::search::v1 as spb;
+
+    let send_event = async |conn: &mut UnixStream, ev: pb::SearchEvent| -> Result<(), Failure> {
+        let resp = pb::Response {
+            error: String::new(),
+            refused: false,
+            response: Some(pb::response::Response::Search(ev)),
+        };
+        write_frame_async(conn, &resp)
+            .await
+            .map_err(|e| Failure::from(e.to_string()))
+    };
+
+    let matcher = crate::search::LocalMatcher::compile(
+        &req.pattern,
+        req.literal,
+        req.case_insensitive,
+        req.word_regexp,
+        req.line_regexp,
+    )
+    .map_err(|message| Failure {
+        message,
+        refused: true,
+    })?;
+    let globs = crate::search::GlobFilter::compile(&req.include_globs, &req.exclude_globs)
+        .map_err(|message| Failure {
+            message,
+            refused: true,
+        })?;
+
+    let mut path_prefixes: Vec<String> = req
+        .path_prefixes
+        .iter()
+        .map(|p| {
+            let p = p.trim_matches('/');
+            match &extra_prefix {
+                Some(ep) if p.is_empty() => ep.clone(),
+                Some(ep) => format!("{ep}/{p}"),
+                None => p.to_owned(),
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    if path_prefixes.is_empty()
+        && let Some(ep) = extra_prefix
+    {
+        path_prefixes.push(ep);
+    }
+
+    let snap = active.mount.model().search_snapshot();
+    let Some(base_tree) = snap.base_tree.clone() else {
+        send_event(
+            conn,
+            pb::SearchEvent {
+                done: true,
+                fallback_needed: true,
+                fallback_reason: "workspace base tree is conflicted or empty".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        return Ok(());
+    };
+    let Some(search_client) = active.shared.search_client() else {
+        send_event(
+            conn,
+            pb::SearchEvent {
+                done: true,
+                fallback_needed: true,
+                fallback_reason: "no ok search endpoint configured".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        return Ok(());
+    };
+
+    // Unresolved renamed directories cannot be queried by a single TreeId; fail open cleanly.
+    let mut resolved_renamed_dirs: Vec<(String, Vec<u8>)> = Vec::new();
+    for (dir_prefix, terms) in &snap.renamed_dirs {
+        match terms.as_resolved().and_then(|t| t.as_ref()) {
+            Some(tid) => resolved_renamed_dirs.push((dir_prefix.clone(), tid.to_bytes())),
+            None => {
+                send_event(
+                    conn,
+                    pb::SearchEvent {
+                        done: true,
+                        fallback_needed: true,
+                        fallback_reason: "workspace contains an unresolved renamed directory"
+                            .into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    let max_matches = if req.max_matches == 0 {
+        1_000usize
+    } else {
+        req.max_matches as usize
+    };
+    let context_lines = req.context_lines as usize;
+
+    let remote_query = spb::Query {
+        pattern: req.pattern.clone(),
+        literal: req.literal,
+        case_insensitive: req.case_insensitive,
+        word_regexp: req.word_regexp,
+        line_regexp: req.line_regexp,
+        syntax: spb::QuerySyntax::Re2 as i32,
+    };
+    let remote_req = spb::SearchMatchesRequest {
+        repository_id: active.shared.config.repository_id,
+        tree_id: base_tree,
+        commit_id: snap.recorded_commit.clone(),
+        path_prefixes: path_prefixes.clone(),
+        query: Some(remote_query.clone()),
+        include_globs: req.include_globs.clone(),
+        exclude_globs: req.exclude_globs.clone(),
+        exclude_paths: snap.exclude_paths.clone(),
+        exclude_prefixes: snap.exclude_prefixes.clone(),
+        sparse_patterns: snap.sparse.clone(),
+        context_lines: req.context_lines,
+        max_matches: max_matches as u32,
+        include_binary: req.include_binary,
+        files_only: req.files_only,
+    };
+
+    // Run remote search and local overlay scan concurrently.
+    let remote_fut = {
+        let client = search_client.clone();
+        shared::run(async move {
+            match tokio::time::timeout(SEARCH_MATCHES_TIMEOUT, client.matches(remote_req)).await {
+                Ok(r) => r,
+                Err(_) => Err(tonic::Status::deadline_exceeded(
+                    "ok search did not answer in time",
+                )),
+            }
+        })
+    };
+
+    let local_handle = {
+        let mount = active.mount.clone();
+        let shared = active.shared.clone();
+        let prefixes = path_prefixes.clone();
+        let sparse = snap.sparse.clone();
+        let local_files = snap.local_files;
+        let renamed_files = snap.renamed_files;
+        let redirects = snap.redirects;
+        let include_binary = req.include_binary;
+        let files_only = req.files_only;
+        let include_redirects = req.include_redirects;
+        tokio::task::spawn_blocking(move || {
+            scan_local_overlay(
+                &mount,
+                &shared,
+                &matcher,
+                &globs,
+                &prefixes,
+                &sparse,
+                &local_files,
+                &renamed_files,
+                &redirects,
+                context_lines,
+                files_only,
+                include_binary,
+                include_redirects,
+                max_matches,
+            )
+        })
+    };
+
+    let (remote_res, local_res) = tokio::join!(remote_fut, local_handle);
+    let remote_frames = match remote_res {
+        Ok(frames) => frames,
+        Err(status) => {
+            send_event(
+                conn,
+                pb::SearchEvent {
+                    done: true,
+                    fallback_needed: true,
+                    fallback_reason: format!("ok search unavailable: {}", status.message()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let mut merged: std::collections::BTreeMap<String, (Vec<pb::SearchLineMatch>, bool)> =
+        std::collections::BTreeMap::new();
+    let mut remote_truncated = false;
+    let mut delta_scanned = 0u64;
+
+    for frame in remote_frames {
+        match frame.frame {
+            Some(spb::search_matches_response::Frame::File(f)) => {
+                let lines = f
+                    .lines
+                    .into_iter()
+                    .map(|l| pb::SearchLineMatch {
+                        line_number: l.line_number,
+                        text: l.text,
+                        is_context: l.is_context,
+                        ranges: l
+                            .ranges
+                            .into_iter()
+                            .map(|r| pb::SearchMatchRange {
+                                start: r.start,
+                                end: r.end,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                merged.insert(f.path, (lines, false));
+            }
+            Some(spb::search_matches_response::Frame::Summary(sum)) => {
+                if sum.fallback_needed {
+                    send_event(
+                        conn,
+                        pb::SearchEvent {
+                            done: true,
+                            fallback_needed: true,
+                            fallback_reason: sum.fallback_reason,
+                            delta_files_scanned: u64::from(sum.delta_files_scanned),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                remote_truncated |= sum.truncated;
+                delta_scanned += u64::from(sum.delta_files_scanned);
+            }
+            None => {}
+        }
+    }
+
+    // Query any unchanged renamed directories by their moved TreeId and remap paths under dir_prefix.
+    for (dir_prefix, dir_tree) in resolved_renamed_dirs {
+        let sub_req = spb::SearchMatchesRequest {
+            repository_id: active.shared.config.repository_id,
+            tree_id: dir_tree,
+            commit_id: Vec::new(),
+            path_prefixes: Vec::new(),
+            query: Some(remote_query.clone()),
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            exclude_paths: Vec::new(),
+            exclude_prefixes: Vec::new(),
+            sparse_patterns: Vec::new(),
+            context_lines: req.context_lines,
+            max_matches: max_matches as u32,
+            include_binary: req.include_binary,
+            files_only: req.files_only,
+        };
+        let client = search_client.clone();
+        let sub_res = shared::run(async move {
+            match tokio::time::timeout(SEARCH_MATCHES_TIMEOUT, client.matches(sub_req)).await {
+                Ok(r) => r,
+                Err(_) => Err(tonic::Status::deadline_exceeded("timeout")),
+            }
+        })
+        .await;
+        match sub_res {
+            Ok(frames) => {
+                for frame in frames {
+                    match frame.frame {
+                        Some(spb::search_matches_response::Frame::File(f)) => {
+                            let full_path = if dir_prefix.is_empty() {
+                                f.path
+                            } else {
+                                format!("{dir_prefix}/{}", f.path)
+                            };
+                            if !crate::search::match_prefixes(&full_path, &path_prefixes)
+                                || !crate::search::match_sparse(&full_path, &snap.sparse)
+                                || snap.exclude_paths.iter().any(|p| p == &full_path)
+                            {
+                                continue;
+                            }
+                            let lines = f
+                                .lines
+                                .into_iter()
+                                .map(|l| pb::SearchLineMatch {
+                                    line_number: l.line_number,
+                                    text: l.text,
+                                    is_context: l.is_context,
+                                    ranges: l
+                                        .ranges
+                                        .into_iter()
+                                        .map(|r| pb::SearchMatchRange {
+                                            start: r.start,
+                                            end: r.end,
+                                        })
+                                        .collect(),
+                                })
+                                .collect();
+                            merged.insert(full_path, (lines, true));
+                        }
+                        Some(spb::search_matches_response::Frame::Summary(sum)) => {
+                            if sum.fallback_needed {
+                                send_event(
+                                    conn,
+                                    pb::SearchEvent {
+                                        done: true,
+                                        fallback_needed: true,
+                                        fallback_reason: sum.fallback_reason,
+                                        ..Default::default()
+                                    },
+                                )
+                                .await?;
+                                return Ok(());
+                            }
+                            remote_truncated |= sum.truncated;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Err(_) => {
+                send_event(
+                    conn,
+                    pb::SearchEvent {
+                        done: true,
+                        fallback_needed: true,
+                        fallback_reason: "renamed directory search unavailable".into(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    let (local_matches, local_truncated) = local_res.map_err(|e| Failure::from(e.to_string()))?;
+    for (path, lines) in local_matches {
+        merged.insert(path, (lines, true));
+    }
+
+    let mut total_emitted = 0usize;
+    let mut truncated = remote_truncated || local_truncated;
+    for (path, (mut lines, from_overlay)) in merged {
+        let count = if req.files_only {
+            1
+        } else {
+            lines.iter().filter(|l| !l.is_context).count()
+        };
+        if total_emitted >= max_matches {
+            truncated = true;
+            break;
+        }
+        if !req.files_only && total_emitted + count > max_matches {
+            let allow = max_matches - total_emitted;
+            let mut kept = Vec::new();
+            let mut seen = 0usize;
+            for l in lines {
+                if !l.is_context {
+                    if seen >= allow {
+                        break;
+                    }
+                    seen += 1;
+                }
+                kept.push(l);
+            }
+            lines = kept;
+            truncated = true;
+            total_emitted = max_matches;
+        } else {
+            total_emitted += count;
+        }
+        send_event(
+            conn,
+            pb::SearchEvent {
+                path,
+                lines,
+                from_overlay,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
+
+    send_event(
+        conn,
+        pb::SearchEvent {
+            done: true,
+            truncated,
+            delta_files_scanned: delta_scanned,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_local_overlay(
+    mount: &Mount,
+    shared: &Arc<Shared>,
+    matcher: &crate::search::LocalMatcher,
+    globs: &crate::search::GlobFilter,
+    prefixes: &[String],
+    sparse: &[String],
+    local_files: &[crate::model::LocalOverlayFile],
+    renamed_files: &[crate::model::RenamedOkFile],
+    redirects: &[(String, PathBuf)],
+    context_lines: usize,
+    files_only: bool,
+    include_binary: bool,
+    include_redirects: bool,
+    max_matches: usize,
+) -> (Vec<(String, Vec<pb::SearchLineMatch>)>, bool) {
+    let mut out = Vec::new();
+    let mut matched_total = 0usize;
+    let mut truncated = false;
+    let secret_targeted = prefixes.iter().any(|p| {
+        let p = p.trim_matches('/');
+        p == "secret" || p.starts_with("secret/")
+    });
+
+    for f in local_files {
+        if matched_total >= max_matches {
+            truncated = true;
+            break;
+        }
+        if f.is_secret && !secret_targeted {
+            continue;
+        }
+        if !crate::search::match_prefixes(&f.path, prefixes)
+            || !crate::search::match_sparse(&f.path, sparse)
+            || !globs.matches(&f.path)
+        {
+            continue;
+        }
+        let data = if f.is_secret {
+            match mount.secret_value_if_held(f.ino) {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            if f.size > crate::search::MAX_LOCAL_SCAN_BYTES {
+                continue;
+            }
+            match std::fs::read(&f.overlay_path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            }
+        };
+        let remaining = max_matches.saturating_sub(matched_total);
+        let (lines, count) =
+            matcher.match_bytes(&data, context_lines, files_only, include_binary, remaining);
+        if count > 0 {
+            matched_total += count;
+            out.push((f.path.clone(), lines));
+        }
+    }
+
+    for f in renamed_files {
+        if matched_total >= max_matches {
+            truncated = true;
+            break;
+        }
+        if !crate::search::match_prefixes(&f.path, prefixes)
+            || !crate::search::match_sparse(&f.path, sparse)
+            || !globs.matches(&f.path)
+        {
+            continue;
+        }
+        let Ok(sid) = store_id(f.file_id.as_bytes()) else {
+            continue;
+        };
+        let data = match shared.local_bytes(&sid) {
+            Some(b) => b,
+            None => {
+                let s = shared.clone();
+                let res = bounded(async move {
+                    let Some(m) = s.manifest(sid).await.map_err(status_io)? else {
+                        return Ok(Vec::new());
+                    };
+                    if m.size > crate::search::MAX_LOCAL_SCAN_BYTES {
+                        return Ok(Vec::new());
+                    }
+                    s.read_range(sid, 0, m.size).await.map_err(status_io)
+                });
+                match res {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                }
+            }
+        };
+        let remaining = max_matches.saturating_sub(matched_total);
+        let (lines, count) =
+            matcher.match_bytes(&data, context_lines, files_only, include_binary, remaining);
+        if count > 0 {
+            matched_total += count;
+            out.push((f.path.clone(), lines));
+        }
+    }
+
+    if include_redirects && !truncated {
+        for (redir_prefix, target_dir) in redirects {
+            let mut stack = vec![(redir_prefix.clone(), target_dir.clone())];
+            while let Some((rel, dir)) = stack.pop() {
+                if matched_total >= max_matches {
+                    truncated = true;
+                    break;
+                }
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    let child_rel = if rel.is_empty() {
+                        name_str.to_owned()
+                    } else {
+                        format!("{rel}/{name_str}")
+                    };
+                    if ft.is_dir() {
+                        stack.push((child_rel, entry.path()));
+                    } else if ft.is_file() {
+                        if !crate::search::match_prefixes(&child_rel, prefixes)
+                            || !globs.matches(&child_rel)
+                        {
+                            continue;
+                        }
+                        if entry
+                            .metadata()
+                            .is_ok_and(|m| m.len() > crate::search::MAX_LOCAL_SCAN_BYTES)
+                        {
+                            continue;
+                        }
+                        if let Ok(data) = std::fs::read(entry.path()) {
+                            let remaining = max_matches.saturating_sub(matched_total);
+                            let (lines, count) = matcher.match_bytes(
+                                &data,
+                                context_lines,
+                                files_only,
+                                include_binary,
+                                remaining,
+                            );
+                            if count > 0 {
+                                matched_total += count;
+                                out.push((child_rel, lines));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (out, truncated)
+}
+
 fn read_negotiated(p: &Path) -> Option<fuse::Negotiated> {
     let s = std::fs::read_to_string(p).ok()?;
     let (minor, flags) = s.trim().split_once(' ')?;

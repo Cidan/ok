@@ -6,6 +6,7 @@ mod changelists;
 mod commands;
 mod fs;
 mod git;
+mod grep;
 mod lifecycle;
 mod locks;
 mod secrets;

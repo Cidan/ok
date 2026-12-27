@@ -495,9 +495,14 @@ One machine writes to a workspace at a time, so two never silently diverge:
   changed paths, for editor integrations and watchers — and what editors miss is measured once it
   runs. `jj fs watch` prints it: `changed <path>` for each path written, created, moved, or
   removed, and `checkout` when a checkout moves the workspace to another tree.
-- **Search.** ripgrep or `grep -r` over the whole tree reads the whole tree, as on a real
-  checkout; afterwards it is local. ok's code search, not the mount, is the tool for searching
-  everything.
+- **Search.** `jj grep` (and the control socket's `Search` RPC, working identically on Linux FUSE
+  and macOS NFSv3) queries ok's server-side trigram search service (`ok.search.v1.Search`) for the
+  workspace's base tree and merges results with a live scan of the local dirty overlay. On Linux
+  FUSE, unmodified CLI search tools (`grep`, `rg`, `ag`, `ugrep`, `ack`) with safe positive
+  trigram queries also trigger transparent trigram-pruned `readdir` (`FOPEN_KEEP_CACHE` without
+  `FOPEN_CACHE_DIR`), narrowing traversal to server-indexed candidates unioned with live dirty
+  overlay entries while serving real file bytes and failing open to unfiltered `readdir` on any
+  ambiguous flag or offline server.
 
 ## macOS
 

@@ -67,6 +67,8 @@ type Config struct {
 	Deploy Deploy `yaml:"deploy"`
 	// Secrets is ok secrets' (docs/secrets.md).
 	Secrets Secrets `yaml:"secrets"`
+	// Search is ok search's trigram code search configuration.
+	Search Search `yaml:"search"`
 	// Tenancy is who owns what (docs/hosted.md, "Tenancy, as built").
 	Tenancy Tenancy `yaml:"tenancy"`
 	// Cell is the cell a role serves (docs/hosted.md, "Cells, as built"): every role's but
@@ -409,6 +411,14 @@ var DefaultEgress = []string{
 	"registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "static.crates.io", "index.crates.io",
 }
 
+// Search is ok search's trigram code search configuration.
+type Search struct {
+	// Objects is the object store immutable search shards are kept in; defaults to SCM's Objects.
+	Objects Objects `yaml:"objects"`
+	// CacheDir is the local disk directory holding mmap'd shard copies and diff spools.
+	CacheDir string `yaml:"cache_dir"`
+}
+
 // SCM is the SCM role's configuration.
 type SCM struct {
 	// Objects is the object store file contents are kept in.
@@ -645,13 +655,14 @@ type Roles struct {
 	Deploy     string `yaml:"deploy"`
 	Edge       string `yaml:"edge"`
 	Secrets    string `yaml:"secrets"`
+	Search     string `yaml:"search"`
 }
 
 // All are the roles' robots by role name, for those named.
 func (r Roles) All() map[string]string {
 	out := map[string]string{}
 	for k, v := range map[string]string{"identity": r.Identity, "scm": r.SCM, "control": r.Control, "automation": r.Automation, "worker": r.Worker, "deploy": r.Deploy,
-		"edge": r.Edge, "secrets": r.Secrets} {
+		"edge": r.Edge, "secrets": r.Secrets, "search": r.Search} {
 		if v != "" {
 			out[k] = v
 		}
@@ -671,6 +682,7 @@ type Services struct {
 	Automation string `yaml:"automation"`
 	Deploy     string `yaml:"deploy"`
 	Secrets    string `yaml:"secrets"`
+	Search     string `yaml:"search"`
 }
 
 // Workload is how a role other than identity proves itself to the others: a credential for a key

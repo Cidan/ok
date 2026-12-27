@@ -484,6 +484,47 @@ pub struct Conflict {
     pub marker_len: u32,
 }
 
+/// A live materialized regular file in the workspace overlay.
+#[derive(Clone, Debug)]
+pub struct LocalOverlayFile {
+    pub path: String,
+    pub ino: Ino,
+    pub overlay_path: PathBuf,
+    pub is_secret: bool,
+    pub size: u64,
+}
+
+/// A file moved unchanged from the base tree to a new path in the overlay.
+#[derive(Clone, Debug)]
+pub struct RenamedOkFile {
+    pub path: String,
+    pub file_id: FileId,
+    pub size: Option<u64>,
+}
+
+/// Zero-fetch snapshot of a workspace's base tree and local overlay for search merging.
+#[derive(Clone, Debug)]
+pub struct SearchSnapshot {
+    pub base_tree: Option<Vec<u8>>,
+    pub recorded_commit: Vec<u8>,
+    pub sparse: Vec<String>,
+    pub seq: u64,
+    pub exclude_paths: Vec<String>,
+    pub exclude_prefixes: Vec<String>,
+    pub local_files: Vec<LocalOverlayFile>,
+    pub renamed_files: Vec<RenamedOkFile>,
+    pub renamed_dirs: Vec<(String, Terms)>,
+    pub redirects: Vec<(String, PathBuf)>,
+}
+
+/// Local overlay delta for a single directory inode.
+#[derive(Clone, Debug)]
+pub struct OverlayChildren {
+    pub under: Under,
+    pub added: Vec<Listed>,
+    pub whiteouts: HashSet<OsString>,
+}
+
 pub struct Model {
     inodes: HashMap<Ino, Inode>,
     next: Ino,
@@ -3572,6 +3613,184 @@ impl Model {
             }
         }
         (files, bytes)
+    }
+
+    /// Snapshots the workspace's base tree, sparse patterns, and live local overlay state in
+    /// O(dirty paths) without issuing any remote fetches (//docs/ok search.md).
+    pub fn search_snapshot(&self) -> SearchSnapshot {
+        let base_tree = self
+            .base
+            .as_resolved()
+            .and_then(|t| t.as_ref())
+            .map(|id| id.to_bytes());
+        let sparse = self
+            .sparse
+            .iter()
+            .map(|p| p.as_internal_file_string().to_owned())
+            .collect();
+        let mut snap = SearchSnapshot {
+            base_tree,
+            recorded_commit: self.recorded_commit.clone(),
+            sparse,
+            seq: self.seq,
+            exclude_paths: Vec::new(),
+            exclude_prefixes: Vec::new(),
+            local_files: Vec::new(),
+            renamed_files: Vec::new(),
+            renamed_dirs: Vec::new(),
+            redirects: Vec::new(),
+        };
+        self.collect_overlay_for_search(ROOT, "", &mut snap);
+        snap
+    }
+
+    fn collect_overlay_for_search(&self, dir_ino: Ino, prefix: &str, snap: &mut SearchSnapshot) {
+        let Some(inode) = self.inodes.get(&dir_ino) else {
+            return;
+        };
+        let Some(ov) = inode.dir.as_ref().and_then(|d| d.overlay.as_ref()) else {
+            return;
+        };
+        match &ov.under {
+            Under::Base => {}
+            Under::Empty => {
+                if !prefix.is_empty() {
+                    snap.exclude_prefixes.push(prefix.to_owned());
+                }
+            }
+            Under::Tree(terms) => {
+                if !prefix.is_empty() {
+                    snap.exclude_prefixes.push(prefix.to_owned());
+                }
+                snap.renamed_dirs.push((prefix.to_owned(), terms.clone()));
+            }
+        }
+        for (name, slot) in &ov.slots {
+            if dir_ino == ROOT && name == JJ_NAME {
+                continue;
+            }
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let child_path = if prefix.is_empty() {
+                name_str.to_owned()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            match *slot {
+                Slot::Whiteout => {
+                    snap.exclude_paths.push(child_path.clone());
+                    snap.exclude_prefixes.push(child_path);
+                }
+                Slot::Node(child_ino) => {
+                    let Some(child) = self.inodes.get(&child_ino) else {
+                        continue;
+                    };
+                    match child.kind {
+                        Kind::Dir => {
+                            let has_overlay =
+                                child.dir.as_ref().is_some_and(|d| d.overlay.is_some());
+                            if has_overlay {
+                                self.collect_overlay_for_search(child_ino, &child_path, snap);
+                            } else if let Content::Fixed(Value::Tree(t)) = &child.content {
+                                snap.exclude_prefixes.push(child_path.clone());
+                                snap.renamed_dirs.push((child_path, t.clone()));
+                            } else if !matches!(ov.under, Under::Base) {
+                                snap.exclude_prefixes.push(child_path);
+                            }
+                        }
+                        Kind::File => {
+                            snap.exclude_paths.push(child_path.clone());
+                            // In case a new file replaced a directory at the same path.
+                            snap.exclude_prefixes.push(child_path.clone());
+                            match &child.content {
+                                Content::Materialized => {
+                                    snap.local_files.push(LocalOverlayFile {
+                                        path: child_path,
+                                        ino: child_ino,
+                                        overlay_path: self.overlay_path(child_ino),
+                                        is_secret: self.is_secret(child_ino),
+                                        size: child.size,
+                                    });
+                                }
+                                Content::Fixed(Value::File { id, .. }) => {
+                                    snap.renamed_files.push(RenamedOkFile {
+                                        path: child_path,
+                                        file_id: id.clone(),
+                                        size: self.cache.sizes.get(id).copied(),
+                                    });
+                                }
+                                Content::Derived => {
+                                    if let Some((_, Value::File { id, .. })) = &child.derived {
+                                        snap.renamed_files.push(RenamedOkFile {
+                                            path: child_path,
+                                            file_id: id.clone(),
+                                            size: self.cache.sizes.get(id).copied(),
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Kind::Symlink => {
+                            snap.exclude_paths.push(child_path.clone());
+                            snap.exclude_prefixes.push(child_path.clone());
+                            if child.redirect {
+                                let target = PathBuf::from(OsStr::from_bytes(&child.target));
+                                snap.redirects.push((child_path, target));
+                            }
+                        }
+                        Kind::Fifo | Kind::Socket => {
+                            snap.exclude_paths.push(child_path.clone());
+                            snap.exclude_prefixes.push(child_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the live local overlay delta for a single directory inode (used by Linux FUSE
+    /// trigram-pruned `opendir` to union dirty entries in O(dirty slots) without remote fetches).
+    pub fn overlay_children(&self, dir_ino: Ino) -> Option<OverlayChildren> {
+        let inode = self.inodes.get(&dir_ino)?;
+        let ov = inode.dir.as_ref()?.overlay.as_ref()?;
+        let mut added = Vec::new();
+        let mut whiteouts = HashSet::new();
+        for (name, slot) in &ov.slots {
+            if dir_ino == ROOT && name == JJ_NAME {
+                continue;
+            }
+            match *slot {
+                Slot::Whiteout => {
+                    whiteouts.insert(name.clone());
+                }
+                Slot::Node(c) => {
+                    if let Some(child) = self.inodes.get(&c) {
+                        added.push(Listed {
+                            name: name.clone(),
+                            kind: child.kind,
+                        });
+                    }
+                }
+            }
+        }
+        Some(OverlayChildren {
+            under: ov.under.clone(),
+            added,
+            whiteouts,
+        })
+    }
+
+    /// Returns the workspace's resolved base tree ID (None if conflicted or empty) and recorded
+    /// commit ID without fetching anything.
+    pub fn base_tree_and_commit(&self) -> (Option<Vec<u8>>, Vec<u8>) {
+        let tree = self
+            .base
+            .as_resolved()
+            .and_then(|t| t.as_ref())
+            .map(|id| id.to_bytes());
+        (tree, self.recorded_commit.clone())
     }
 
     /// Every file ID ok holds content for under a path, to prefetch (derived and fixed files

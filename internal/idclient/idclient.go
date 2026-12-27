@@ -38,7 +38,7 @@ import (
 var Callers = map[string]okpb.Caller{
 	"identity": okpb.Caller_CALLER_IDENTITY, "scm": okpb.Caller_CALLER_SCM, "control": okpb.Caller_CALLER_CONTROL,
 	"automation": okpb.Caller_CALLER_AUTOMATION, "worker": okpb.Caller_CALLER_WORKER, "deploy": okpb.Caller_CALLER_DEPLOY,
-	"edge": okpb.Caller_CALLER_EDGE, "secrets": okpb.Caller_CALLER_SECRETS,
+	"edge": okpb.Caller_CALLER_EDGE, "secrets": okpb.Caller_CALLER_SECRETS, "search": okpb.Caller_CALLER_SEARCH,
 }
 
 // Roles are the robots the installation's roles run as, for an authn.Resolver.

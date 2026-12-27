@@ -34,9 +34,40 @@ pub struct RepoConfig {
     /// log, which ok no longer serves (`jj clone` replaces it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// Optional explicit code search endpoint (overrides `endpoint` and `OK_SEARCH_ENDPOINT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_endpoint: Option<String>,
 }
 
+/// Environment variable overriding the code search endpoint (`off` or `none` disables it).
+pub const SEARCH_ENDPOINT_ENV: &str = "OK_SEARCH_ENDPOINT";
+
 impl RepoConfig {
+    /// Returns the code search endpoint for this repository, or `None` when disabled.
+    pub fn search_endpoint(&self) -> Option<String> {
+        if let Ok(v) = std::env::var(SEARCH_ENDPOINT_ENV) {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Some(ep) = &self.search_endpoint {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Some(rest) = self.endpoint.strip_prefix("https://scm.") {
+            return Some(format!("https://search.{rest}"));
+        }
+        if self.endpoint.starts_with("https://") {
+            return Some(self.endpoint.clone());
+        }
+        None
+    }
     /// Reads the config from a store directory.
     pub fn read(store_path: &Path) -> io::Result<Self> {
         let text = std::fs::read_to_string(store_path.join(FILE))?;

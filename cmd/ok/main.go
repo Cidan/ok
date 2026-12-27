@@ -55,6 +55,8 @@ Usage:
                                            run the deployer: migrations, rolls, and the tree
   ok secrets serve [-config ok.yaml] [-dev]
                                            run ok secrets: repositories' secrets, sealed under their own keys
+  ok search serve [-config ok.yaml] [-dev]
+                                           run ok search: trigram code search over repositories
   ok secrets rotate REPOSITORY             make a repository's next key version
   ok secrets rewrap REPOSITORY             wrap its data keys again under its newest key, retiring the rest
   ok secrets transfer -to STORE REPOSITORY move its secrets' sealed values into another store
@@ -177,6 +179,8 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return deployAgent(args[2:])
 	case "secrets serve":
 		return secretsServe(args[2:])
+	case "search serve":
+		return searchServe(args[2:])
 	case "secrets rotate":
 		return secretsRotate(args[2:], stdout)
 	case "secrets rewrap":

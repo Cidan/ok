@@ -12,6 +12,7 @@ pub mod nfs;
 #[cfg(target_os = "macos")]
 pub mod nfsd;
 pub mod persist;
+pub mod search;
 pub mod snapshot;
 pub mod systemd;
 pub mod workingcopy;

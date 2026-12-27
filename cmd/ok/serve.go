@@ -27,6 +27,7 @@ import (
 	idrole "github.com/Cidan/ok/internal/id/role"
 	"github.com/Cidan/ok/internal/idclient"
 	scmrole "github.com/Cidan/ok/internal/scm/role"
+	searchrole "github.com/Cidan/ok/internal/search/role"
 	secretsrole "github.com/Cidan/ok/internal/secrets/role"
 	"github.com/Cidan/ok/internal/serve"
 	"github.com/Cidan/ok/internal/serve/inproc"
@@ -35,7 +36,7 @@ import (
 
 // serverRoles are the roles ok serve runs, in the order they are built: each after those it
 // calls.
-var serverRoles = []string{"identity", "scm", "automation", "deploy", "control", "secrets"}
+var serverRoles = []string{"identity", "scm", "automation", "deploy", "control", "secrets", "search"}
 
 // serveRoles runs several server roles in one process, on one port: a small installation's whole
 // ok. ok identity is among them, and certifies the others' keys directly, each its own robot's; the
@@ -83,6 +84,9 @@ func serveRolesUntil(ctx context.Context, args []string) error {
 	// All runs ok secrets where the installation keeps secrets: where it names their root.
 	if all && cfg.Secrets.Root == "" {
 		run["secrets"] = false
+	}
+	if all && cfg.Roles.Search == "" {
+		run["search"] = false
 	}
 	if run["deploy"] && cfg.Deploy.Checkout == "virtual" {
 		if err := checkout.RequireIsolated(); err != nil {
@@ -240,6 +244,23 @@ func serveRolesUntil(ctx context.Context, args []string) error {
 		}
 		closers = append(closers, sec.Close)
 		roots = append(roots, sec.Root)
+	}
+	if run["search"] {
+		searchBot := cfg.Roles.Search
+		if searchBot == "" {
+			searchBot = "search.ok"
+		}
+		c, err := dialAs(searchBot, "identity", "scm")
+		if err != nil {
+			return err
+		}
+		srch, err := searchrole.Build(ctx, cfg, searchrole.Options{Dev: *dev, Identity: c["identity"], SCM: c["scm"],
+			Roots: idclient.LocalRoots(id.CA)})
+		if err != nil {
+			return fmt.Errorf("ok search: %w", err)
+		}
+		closers = append(closers, srch.Close)
+		roots = append(roots, srch.Root)
 	}
 	if run["control"] {
 		c, err := dialAs(cfg.Roles.Control, "identity", "scm", "automation", "deploy")

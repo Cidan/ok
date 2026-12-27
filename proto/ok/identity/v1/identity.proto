@@ -213,6 +213,7 @@ service Authorization {
   option (ok.v1.callers) = CALLER_CONTROL;
   option (ok.v1.callers) = CALLER_AUTOMATION;
   option (ok.v1.callers) = CALLER_DEPLOY;
+  option (ok.v1.callers) = CALLER_SEARCH;
   // Facts are what decides what a caller may do to a repository; NOT_FOUND for a repository there
   // is none of, or being created.
   rpc Facts(FactsRequest) returns (FactsResponse);
@@ -267,6 +268,7 @@ service Cells {
   option (ok.v1.callers) = CALLER_DEPLOY;
   option (ok.v1.callers) = CALLER_EDGE;
   option (ok.v1.callers) = CALLER_SECRETS;
+  option (ok.v1.callers) = CALLER_SEARCH;
 
   rpc ListCells(ListCellsRequest) returns (ListCellsResponse);
   // Route is where a repository is, whatever its state: its ID and cell, by its ID or its full
@@ -311,6 +313,7 @@ service Verify {
   option (ok.v1.callers) = CALLER_DEPLOY;
   option (ok.v1.callers) = CALLER_EDGE;
   option (ok.v1.callers) = CALLER_SECRETS;
+  option (ok.v1.callers) = CALLER_SEARCH;
 
   // GetCredential returns the principal a credential belongs to; active is false when the
   // credential is revoked or the principal does not stand. NOT_FOUND for no such credential.

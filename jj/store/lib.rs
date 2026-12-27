@@ -26,6 +26,7 @@ mod outbox;
 pub mod prefetch;
 mod publish;
 mod refs;
+pub mod search;
 pub mod secrets;
 mod segments;
 pub mod shared;
@@ -52,10 +53,13 @@ pub use config::RepoConfig;
 pub use op_heads::OkOpHeadsStore;
 pub use op_store::OkOpStore;
 pub use publish::PublishError;
+pub use search::SearchClient;
 pub use shared::Shared;
 
 /// The SCM protocol's messages, for the CL commands.
 pub use ok_proto::ok::scm::v1 as pb;
+/// The search protocol's messages.
+pub use ok_proto::ok::search::v1 as searchpb;
 
 /// The name every ok store is registered under and recorded as in `.jj/repo/*/type`.
 pub const NAME: &str = "ok";

@@ -12,6 +12,7 @@ const PROTOS: &[&str] = &[
     "proto/ok/control/v1/control.proto",
     "proto/ok/okfs/v1/okfs.proto",
     "proto/ok/secrets/v1/secrets.proto",
+    "proto/ok/search/v1/search.proto",
 ];
 
 fn main() {

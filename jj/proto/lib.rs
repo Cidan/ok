@@ -30,4 +30,9 @@ pub mod ok {
             tonic::include_proto!("ok.secrets.v1");
         }
     }
+    pub mod search {
+        pub mod v1 {
+            tonic::include_proto!("ok.search.v1");
+        }
+    }
 }

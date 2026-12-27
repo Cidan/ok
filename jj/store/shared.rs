@@ -103,6 +103,9 @@ pub struct Shared {
     waits: Mutex<crate::calls::WaitStats>,
     /// What ok secrets last said of whether the repository keeps secrets.
     pub(crate) keeps_secrets: Mutex<Option<crate::secrets::Keeps>>,
+    /// Lazily opened code search client, keyed by endpoint so `OK_SEARCH_ENDPOINT` overrides take
+    /// effect cleanly.
+    search: Mutex<Option<(String, crate::search::SearchClient)>>,
 }
 
 /// A chunk a ranged read is missing, with where it lies in the file it is read from: what the
@@ -185,6 +188,7 @@ impl Shared {
             tree_sizes: tree_sizes_batcher(client.clone(), cache.clone()),
             waits: Mutex::default(),
             keeps_secrets: Mutex::default(),
+            search: Mutex::default(),
             outbox: {
                 let outbox = Outbox::open(store_dir.join("outbox"), store_dir.join("quarantine"))?;
                 cache.register_outbox(&dunce::canonicalize(store_dir.join("outbox"))?)?;
@@ -197,6 +201,25 @@ impl Shared {
         });
         registry.insert(repo_dir, Arc::downgrade(&shared));
         Ok(shared)
+    }
+
+    /// Returns the cached `SearchClient` for this repository, or `None` when code search is
+    /// disabled or no endpoint is configured.
+    pub fn search_client(&self) -> Option<crate::search::SearchClient> {
+        let ep = self.config.search_endpoint()?;
+        let mut guard = self.search.lock().unwrap();
+        if let Some((cached_ep, client)) = guard.as_ref()
+            && *cached_ep == ep
+        {
+            return Some(client.clone());
+        }
+        let client = crate::search::SearchClient::new(
+            ep.clone(),
+            self.config.repository_id,
+            self.config.dev_principal.clone(),
+        );
+        *guard = Some((ep, client.clone()));
+        Some(client)
     }
 
     /// The reads of files' contents and manifests that waited on ok, since this repository was

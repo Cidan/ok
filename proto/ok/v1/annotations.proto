@@ -28,6 +28,8 @@ enum Caller {
   CALLER_EDGE = 16;
   // ok secrets, which holds repositories' secrets' values (docs/secrets.md).
   CALLER_SECRETS = 17;
+  // ok search, which builds and serves repositories' trigram code search indexes.
+  CALLER_SEARCH = 18;
 }
 
 extend google.protobuf.ServiceOptions {

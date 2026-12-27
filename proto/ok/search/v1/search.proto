@@ -1,0 +1,136 @@
+syntax = "proto3";
+
+// ok search: server-side trigram code search over ok repositories.
+package ok.search.v1;
+
+import "proto/ok/v1/annotations.proto";
+
+option go_package = "github.com/Cidan/ok/proto/ok/search/v1;searchpb";
+
+service Search {
+  // People (jj / okfs), robots, and ok's own roles; repository read authorization applies per
+  // request.
+  option (ok.v1.callers) = CALLER_PEOPLE;
+  option (ok.v1.callers) = CALLER_ROBOTS;
+  option (ok.v1.callers) = CALLER_CONTROL;
+  option (ok.v1.callers) = CALLER_AUTOMATION;
+  option (ok.v1.callers) = CALLER_WORKER;
+  option (ok.v1.callers) = CALLER_DEPLOY;
+
+  // Exact line matches (with optional context) over a tree, excluding locally overridden paths.
+  rpc SearchMatches(SearchMatchesRequest) returns (stream SearchMatchesResponse);
+
+  // Superset of repo-relative file paths in a tree that may match the query (zero false negatives).
+  // Consumed by okfs Linux FUSE trigram-pruned readdir.
+  rpc SearchCandidates(SearchCandidatesRequest) returns (SearchCandidatesResponse);
+
+  // Current index generation and progress for a repository.
+  rpc GetIndexStatus(GetIndexStatusRequest) returns (GetIndexStatusResponse);
+}
+
+enum QuerySyntax {
+  QUERY_SYNTAX_UNSPECIFIED = 0;
+  QUERY_SYNTAX_RE2 = 1;
+  QUERY_SYNTAX_ERE = 2;
+  QUERY_SYNTAX_BRE = 3;
+  QUERY_SYNTAX_PCRE2 = 4;
+}
+
+message Query {
+  string pattern = 1;
+  bool literal = 2;
+  bool case_insensitive = 3;
+  bool word_regexp = 4;
+  bool line_regexp = 5;
+  QuerySyntax syntax = 6;
+}
+
+message SearchMatchesRequest {
+  int64 repository_id = 1;
+  // 32-byte root tree ID; empty searches main's latest indexed head.
+  bytes tree_id = 2;
+  // Optional 32-byte commit ID hint for nearest-generation lookup.
+  bytes commit_id = 3;
+  repeated string path_prefixes = 4;
+  Query query = 5;
+  repeated string include_globs = 6;
+  repeated string exclude_globs = 7;
+  // Repo-relative paths overridden or deleted in the caller's local overlay.
+  repeated string exclude_paths = 8;
+  // Repo-relative directory prefixes replaced in the caller's local overlay.
+  repeated string exclude_prefixes = 9;
+  // Workspace sparse patterns (empty or [""] includes the whole tree).
+  repeated string sparse_patterns = 10;
+  uint32 context_lines = 11;
+  uint32 max_matches = 12;
+  bool include_binary = 13;
+  bool files_only = 14;
+}
+
+message MatchRange {
+  uint32 start = 1;
+  uint32 end = 2;
+}
+
+message LineMatch {
+  uint32 line_number = 1;
+  bytes text = 2;
+  bool is_context = 3;
+  repeated MatchRange ranges = 4;
+}
+
+message FileMatch {
+  string path = 1;
+  bytes file_id = 2;
+  repeated LineMatch lines = 3;
+}
+
+message SearchSummary {
+  bool truncated = 1;
+  bytes indexed_commit_id = 2;
+  uint32 delta_files_scanned = 3;
+  bool fallback_needed = 4;
+  string fallback_reason = 5;
+}
+
+message SearchMatchesResponse {
+  oneof frame {
+    FileMatch file = 1;
+    SearchSummary summary = 2;
+  }
+}
+
+message SearchCandidatesRequest {
+  int64 repository_id = 1;
+  // 32-byte root tree ID; empty searches main's latest indexed head.
+  bytes tree_id = 2;
+  bytes commit_id = 3;
+  repeated string path_prefixes = 4;
+  Query query = 5;
+  bool include_binary = 6;
+  uint32 max_candidates = 7;
+}
+
+message SearchCandidatesResponse {
+  // Sorted repo-relative file paths that may match the query.
+  repeated string paths = 1;
+  // Subtree prefixes whose diff exceeded the delta budget and must not be pruned.
+  repeated string unindexed_prefixes = 2;
+  bool fallback = 3;
+  string fallback_reason = 4;
+  bytes indexed_commit_id = 5;
+}
+
+message GetIndexStatusRequest {
+  int64 repository_id = 1;
+}
+
+message GetIndexStatusResponse {
+  bool indexed = 1;
+  int64 generation_id = 2;
+  bytes commit_id = 3;
+  bytes root_tree_id = 4;
+  uint32 shard_count = 5;
+  uint64 doc_count = 6;
+  uint64 shard_bytes = 7;
+}

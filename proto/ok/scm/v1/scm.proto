@@ -77,6 +77,7 @@ service Repositories {
   option (ok.v1.callers) = CALLER_AUTOMATION;
   option (ok.v1.callers) = CALLER_WORKER;
   option (ok.v1.callers) = CALLER_DEPLOY;
+  option (ok.v1.callers) = CALLER_SEARCH;
   rpc CreateRepository(CreateRepositoryRequest) returns (Repository);
   rpc GetRepository(GetRepositoryRequest) returns (Repository);
   // ForkRepository forks a repository the caller may fork (docs/hosted.md, "GitHub's rules") into
@@ -155,6 +156,7 @@ service Store {
   option (ok.v1.callers) = CALLER_AUTOMATION;
   option (ok.v1.callers) = CALLER_WORKER;
   option (ok.v1.callers) = CALLER_DEPLOY;
+  option (ok.v1.callers) = CALLER_SEARCH;
   // Backend.
   rpc ReadObjects(ReadObjectsRequest) returns (stream ObjectResult);
   rpc ReadFiles(ReadFilesRequest) returns (stream FileData);
@@ -980,6 +982,7 @@ service Browse {
   option (ok.v1.callers) = CALLER_AUTOMATION;
   option (ok.v1.callers) = CALLER_WORKER;
   option (ok.v1.callers) = CALLER_DEPLOY;
+  option (ok.v1.callers) = CALLER_SEARCH;
   rpc GetCommits(GetCommitsRequest) returns (GetCommitsResponse);
   rpc Log(LogRequest) returns (LogResponse);
   rpc ReadTree(ReadTreeRequest) returns (ReadTreeResponse);
@@ -1255,10 +1258,11 @@ message ExportEntry {
 // relay enqueues, on each follower's queue, a job naming each repository whose log grew
 // (internal/bus/follow; docs/state.md, "Events between services").
 service Events {
-  // ok control, ok automation, and ok's deployer follow the SCM's events.
+  // ok control, ok automation, ok's deployer, and ok search follow the SCM's events.
   option (ok.v1.callers) = CALLER_CONTROL;
   option (ok.v1.callers) = CALLER_AUTOMATION;
   option (ok.v1.callers) = CALLER_DEPLOY;
+  option (ok.v1.callers) = CALLER_SEARCH;
   // Read returns up to limit of a repository's events after a place in its log, in order.
   rpc Read(ReadEventsRequest) returns (ReadEventsResponse);
   // Heads lists how far each repository's log reaches, a page at a time by repository: a follower

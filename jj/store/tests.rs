@@ -87,6 +87,7 @@ fn repo() -> (tempfile::TempDir, Arc<Shared>) {
         dev_principal: None,
         cache: Some(dir.path().join("cache")),
         workspace: None,
+        search_endpoint: None,
     }
     .write(&store)
     .unwrap();

@@ -93,6 +93,7 @@ impl Machine {
             dev_principal: Some(PRINCIPAL.to_owned()),
             cache: Some(dir.path().join("cache")),
             workspace: Some(workspace.to_owned()),
+            search_endpoint: None,
         };
         let s = settings();
         ok_store::init_repo(&s, &repo_dir, config, Signer::from_settings(&s).unwrap())

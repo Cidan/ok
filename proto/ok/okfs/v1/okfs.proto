@@ -30,6 +30,7 @@ message Request {
     Present present = 14;
     Unpresent unpresent = 15;
     SealSecret seal_secret = 16;
+    Search search = 17;
   }
 }
 
@@ -49,6 +50,7 @@ message Response {
     FlushReply flush = 9;
     PresentReply present = 10;
     SealSecretReply seal_secret = 12;
+    SearchEvent search = 13;
   }
 }
 
@@ -328,6 +330,54 @@ message Flush {
 }
 message FlushReply {
   int64 checkpoint_id = 1;
+}
+
+// Searches a mounted workspace by merging server-side trigram search results for the workspace's
+// base tree with a live scan of its local dirty overlay. Responses stream as SearchEvent frames
+// ending with a terminal summary frame (done = true).
+message Search {
+  string workspace_id = 1;
+  // Alternative lookup by mount point path when workspace_id is empty.
+  string mount_point = 2;
+  // Optional repo-relative path prefixes restricting the search.
+  repeated string path_prefixes = 3;
+  string pattern = 4;
+  bool literal = 5;
+  bool case_insensitive = 6;
+  bool word_regexp = 7;
+  bool line_regexp = 8;
+  uint32 context_lines = 9;
+  repeated string include_globs = 10;
+  repeated string exclude_globs = 11;
+  uint32 max_matches = 12;
+  bool files_only = 13;
+  bool include_binary = 14;
+  bool include_redirects = 15;
+}
+
+message SearchEvent {
+  // Non-empty for a file match frame; empty on the terminal summary frame (done = true).
+  string path = 1;
+  repeated SearchLineMatch lines = 2;
+  bool from_overlay = 3;
+  // Terminal frame fields.
+  bool done = 4;
+  bool truncated = 5;
+  bool fallback_needed = 6;
+  string fallback_reason = 7;
+  uint64 delta_files_scanned = 8;
+}
+
+message SearchLineMatch {
+  uint32 line_number = 1;
+  bytes text = 2;
+  bool is_context = 3;
+  repeated SearchMatchRange ranges = 4;
+}
+
+message SearchMatchRange {
+  uint32 start = 1;
+  uint32 end = 2;
 }
 
 // ─── On disk ───

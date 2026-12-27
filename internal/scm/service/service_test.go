@@ -656,18 +656,19 @@ func TestPublishRefusals(t *testing.T) {
 // the serving runtime enforces before the service sees a request.
 func TestCallers(t *testing.T) {
 	people, robots, control, automation := okpb.Caller_CALLER_PEOPLE, okpb.Caller_CALLER_ROBOTS, okpb.Caller_CALLER_CONTROL, okpb.Caller_CALLER_AUTOMATION
-	workers, deployer := okpb.Caller_CALLER_WORKER, okpb.Caller_CALLER_DEPLOY
+	workers, deployer, search := okpb.Caller_CALLER_WORKER, okpb.Caller_CALLER_DEPLOY, okpb.Caller_CALLER_SEARCH
 	code := []okpb.Caller{people, robots, control, automation, workers, deployer}
+	codeRead := []okpb.Caller{people, robots, control, automation, workers, deployer, search}
 	for svc, want := range map[string][]okpb.Caller{
-		"ok.scm.v1.Repositories":  code,
-		"ok.scm.v1.Store":         code,
+		"ok.scm.v1.Repositories":  codeRead,
+		"ok.scm.v1.Store":         codeRead,
 		"ok.scm.v1.ChangeLists":   code,
-		"ok.scm.v1.Browse":        code,
+		"ok.scm.v1.Browse":        codeRead,
 		"ok.scm.v1.Workspaces":    code,
 		"ok.scm.v1.Review":        {control},
 		"ok.scm.v1.Landing":       {automation},
 		"ok.scm.v1.LandingChecks": {control, automation},
-		"ok.scm.v1.Events":        {control, automation, deployer},
+		"ok.scm.v1.Events":        {control, automation, deployer, search},
 	} {
 		got := authn.Callers(svc)
 		slices.Sort(got)

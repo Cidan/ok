@@ -139,13 +139,17 @@ const MAX_SIBLINGS: usize = 4_096;
 /// How long the kernel may keep entries and attributes: they change only when the daemon says so.
 const TTL: Duration = Duration::from_secs(3600);
 
+/// Cached directory listing entries for an open `Handle::Dir`.
+type DirEntries = Arc<Vec<(Listed, Ino)>>;
+
 /// An open file or directory.
 enum Handle {
     File {
         opened: Opened,
     },
     Dir {
-        entries: Arc<Vec<(Listed, Ino)>>,
+        entries: DirEntries,
+        pruned: bool,
     },
     /// A secret. Opened to write, it is read and written in `secret_files` (`value` none); opened
     /// to read, `value` is what that open fetched, for it alone.
@@ -204,6 +208,8 @@ pub struct Mount {
     /// Held while a secret is sealed: jj's snapshot and the checkpointer's seal one at a time, so
     /// a value is stored once.
     sealing: Mutex<()>,
+    /// Optional server-backed Linux FUSE trigram-pruned readdir tracker.
+    search_tracker: Option<Arc<crate::search::SearchTracker>>,
 }
 
 fn to_errno(e: io::Error) -> i32 {
@@ -236,12 +242,30 @@ impl Mount {
             secret_access: Mutex::new(HashMap::new()),
             settings: Mutex::new(None),
             sealing: Mutex::new(()),
+            search_tracker: None,
         })
     }
 
     /// Serves the workspace's secrets through ok secrets (docs/secrets.md).
     pub fn use_secrets(&mut self, secrets: Arc<dyn SecretStore>) {
         self.secrets = Some(secrets);
+    }
+
+    /// Enables transparent Linux FUSE trigram-pruned `readdir` backed by `searcher`.
+    pub fn use_search(&mut self, mount_point: PathBuf, searcher: Arc<dyn crate::search::Searcher>) {
+        self.search_tracker = Some(Arc::new(crate::search::SearchTracker::new(
+            mount_point,
+            searcher,
+        )));
+    }
+
+    /// Returns a copy of a locally written secret's value if currently held in memory.
+    pub fn secret_value_if_held(&self, ino: Ino) -> Option<Vec<u8>> {
+        self.secret_files
+            .lock()
+            .unwrap()
+            .get(&ino)
+            .map(|f| f.value.as_slice().to_vec())
     }
 
     pub fn model(&self) -> MutexGuard<'_, Model> {
@@ -890,9 +914,38 @@ impl fuse::Filesystem for Mount {
         self.with(|m| m.fsync(ino))
     }
 
-    fn opendir(&self, _: &fuse::Ctx, ino: u64, _: i32) -> fuse::Result<fuse::Open> {
+    fn opendir(&self, ctx: &fuse::Ctx, ino: u64, _: i32) -> fuse::Result<fuse::Open> {
+        if let Some(tracker) = &self.search_tracker
+            && let Some(sess) = tracker.session_for(ctx.pid, || self.model().base_tree_and_commit())
+        {
+            if let Some(entries) = self.pruned_dir_entries(ino, &sess)? {
+                let fh = self.new_fh(Handle::Dir {
+                    entries,
+                    pruned: true,
+                });
+                // Omitting FOPEN_CACHE_DIR with FOPEN_KEEP_CACHE routes this handle through
+                // fuse_readdir_uncached while leaving other processes' cached directory pages
+                // intact and uncontaminated (Linux fs/fuse/file.c:264, readdir.c:119,367,598).
+                return Ok(fuse::Open {
+                    fh,
+                    flags: fuse::abi::FOPEN_KEEP_CACHE,
+                });
+            }
+            let entries = self.dir_entries(ino)?;
+            let fh = self.new_fh(Handle::Dir {
+                entries,
+                pruned: false,
+            });
+            return Ok(fuse::Open {
+                fh,
+                flags: fuse::abi::FOPEN_KEEP_CACHE,
+            });
+        }
         let entries = self.dir_entries(ino)?;
-        let fh = self.new_fh(Handle::Dir { entries });
+        let fh = self.new_fh(Handle::Dir {
+            entries,
+            pruned: false,
+        });
         Ok(fuse::Open {
             fh,
             flags: fuse::abi::FOPEN_KEEP_CACHE | fuse::abi::FOPEN_CACHE_DIR,
@@ -908,16 +961,16 @@ impl fuse::Filesystem for Mount {
         buf: &mut fuse::DirBuf<'_>,
     ) -> fuse::Result<()> {
         let known = match self.handles.lock().unwrap().get(&fh) {
-            Some(Handle::Dir { entries }) => Some(entries.clone()),
+            Some(Handle::Dir { entries, pruned }) => Some((entries.clone(), *pruned)),
             _ => None,
         };
         // A handle a previous daemon opened (it restarted): the directory as it stands, whose
         // order is the same.
-        let entries = match known {
-            Some(e) => e,
-            None => self.dir_entries(ino)?,
+        let (entries, pruned) = match known {
+            Some(pair) => pair,
+            None => (self.dir_entries(ino)?, false),
         };
-        self.fill(ino, &entries, offset, buf)
+        self.fill(ino, &entries, offset, buf, pruned)
     }
 
     fn releasedir(&self, _: &fuse::Ctx, _: u64, fh: u64) {
@@ -990,6 +1043,91 @@ impl Mount {
         Ok(Arc::new(entries))
     }
 
+    /// Pruned directory listing for an active `SearchSession`: unions server-indexed candidate
+    /// children with live dirty overlay entries in O(candidates + dirty slots) without fetching
+    /// remote trees for pruned-away subtrees. Returns `Ok(None)` when this directory must be
+    /// served unpruned (e.g., renamed base directory or server-reported unindexed prefix).
+    fn pruned_dir_entries(
+        &self,
+        ino: Ino,
+        sess: &crate::search::SearchSession,
+    ) -> fuse::Result<Option<DirEntries>> {
+        if self.is_closed() {
+            return Err(libc::ENOTCONN);
+        }
+        let Some(tree) = sess.tree.as_ref() else {
+            return Ok(None);
+        };
+        let (path, parent, overlay) = {
+            let m = self.model();
+            let Some(p) = m.path_of(ino) else {
+                return Ok(None);
+            };
+            (
+                p.as_internal_file_string().to_owned(),
+                m.parent_of(ino).unwrap_or(ROOT),
+                m.overlay_children(ino),
+            )
+        };
+        if tree.is_unpruned(&path) {
+            return Ok(None);
+        }
+        if overlay
+            .as_ref()
+            .is_some_and(|ov| matches!(ov.under, crate::model::Under::Tree(_)))
+        {
+            return Ok(None);
+        }
+
+        let mut merged: std::collections::BTreeMap<std::ffi::OsString, Kind> =
+            std::collections::BTreeMap::new();
+        let skip_base = overlay
+            .as_ref()
+            .is_some_and(|ov| matches!(ov.under, crate::model::Under::Empty));
+        if !skip_base && let Some(cands) = tree.children_of(&path) {
+            for (name, kind) in cands {
+                if overlay
+                    .as_ref()
+                    .is_some_and(|ov| ov.whiteouts.contains(name))
+                {
+                    continue;
+                }
+                if !sess.touches_secret_root && path.is_empty() && name == "secret" {
+                    continue;
+                }
+                merged.insert(name.clone(), *kind);
+            }
+        }
+        if let Some(ov) = overlay {
+            for entry in ov.added {
+                merged.insert(entry.name, entry.kind);
+            }
+        }
+
+        let mut entries = vec![
+            (
+                Listed {
+                    name: ".".into(),
+                    kind: Kind::Dir,
+                },
+                ino,
+            ),
+            (
+                Listed {
+                    name: "..".into(),
+                    kind: Kind::Dir,
+                },
+                parent,
+            ),
+        ];
+        entries.extend(
+            merged
+                .into_iter()
+                .map(|(name, kind)| (Listed { name, kind }, 0)),
+        );
+        Ok(Some(Arc::new(entries)))
+    }
+
     /// Fills a listing's buffer from the entry after `offset`. An entry that is gone since the
     /// directory was opened is left out; one that cannot be read is never left out — the kernel
     /// keeps a listing for as long as the directory's inode lives (`FOPEN_CACHE_DIR`), so an
@@ -1001,8 +1139,9 @@ impl Mount {
         entries: &[(Listed, Ino)],
         offset: u64,
         buf: &mut fuse::DirBuf<'_>,
+        pruned: bool,
     ) -> fuse::Result<()> {
-        if buf.is_plus() && offset < entries.len() as u64 {
+        if !pruned && buf.is_plus() && offset < entries.len() as u64 {
             self.prefetch_sizes(ino);
         }
         let mut filled = false;
