@@ -105,7 +105,7 @@ pub async fn checkout_layers(
                             hex::encode(id)
                         )));
                     }
-                    take_layer(&shared, &b)?;
+                    take_layer(&shared, &b).await?;
                     taken.push(id);
                 }
                 None => {}
@@ -130,7 +130,7 @@ pub async fn checkout_layers(
 }
 
 /// Takes a layer's records into the cache.
-fn take_layer(shared: &Shared, b: &[u8]) -> Result<(), Status> {
+async fn take_layer(shared: &Shared, b: &[u8]) -> Result<(), Status> {
     let lost = |what: String| Status::data_loss(format!("a checkout layer: {what}"));
     let Some(rest) = b.strip_prefix(LAYER_MAGIC) else {
         return Err(lost("not a checkout layer".into()));
@@ -177,14 +177,15 @@ fn take_layer(shared: &Shared, b: &[u8]) -> Result<(), Status> {
         if puts.bytes() > FLUSH_BYTES {
             shared
                 .cache
-                .put_all(&std::mem::take(&mut puts))
+                .put_all_async(std::mem::take(&mut puts))
+                .await
                 .map_err(io_status)?;
         }
     }
     for (tree, s) in sizes {
         puts.sizes(tree, s);
     }
-    shared.cache.put_all(&puts).map_err(io_status)
+    shared.cache.put_all_async(puts).await.map_err(io_status)
 }
 
 /// Caches a file's whole contents as a read of it would: a file of one chunk whole, a larger one as

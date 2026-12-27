@@ -1034,3 +1034,98 @@ fn reconcile_demotes_clean_overlay_trees() {
     );
     assert_eq!(fx.read(&mut m2, "dirty/f").unwrap(), b"v2-uncommitted\n");
 }
+
+#[test]
+fn forget_reclaims_clean_derived_inodes_and_empty_ancestors() {
+    let mut fx = Fixture::new();
+    let base = fx.tree(vec![
+        (
+            "a",
+            Entry::Dir(vec![(
+                "b",
+                Entry::Dir(vec![
+                    ("one.txt", Entry::File(b"one")),
+                    ("two.txt", Entry::File(b"two")),
+                ]),
+            )]),
+        ),
+        ("dirty", Entry::Dir(vec![("f.txt", Entry::File(b"orig"))])),
+    ]);
+    let (mut m, _) = fx.model(&base);
+    let baseline = m.inode_count(); // ROOT + JJ
+
+    let a_ino = fx
+        .run(&mut m, |m| m.lookup(ROOT, name("a"), true))
+        .unwrap()
+        .unwrap();
+    let b_ino = fx
+        .run(&mut m, |m| m.lookup(a_ino, name("b"), true))
+        .unwrap()
+        .unwrap();
+    let one_ino = fx
+        .run(&mut m, |m| m.lookup(b_ino, name("one.txt"), true))
+        .unwrap()
+        .unwrap();
+    let two_ino = fx
+        .run(&mut m, |m| m.lookup(b_ino, name("two.txt"), true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(m.inode_count(), baseline + 4);
+
+    // Forgetting directories while children remain loaded keeps ancestors alive.
+    m.forget(a_ino, 1);
+    m.forget(b_ino, 1);
+    assert_eq!(m.inode_count(), baseline + 4);
+
+    // Forgetting one.txt reclaims only one.txt because two.txt is still loaded under b.
+    m.forget(one_ino, 1);
+    assert_eq!(m.inode_count(), baseline + 3);
+
+    // Forgetting two.txt reclaims two.txt, b, and a recursively.
+    m.forget(two_ino, 1);
+    assert_eq!(m.inode_count(), baseline);
+
+    // Re-looking up the reclaimed path succeeds cleanly.
+    assert_eq!(fx.read(&mut m, "a/b/one.txt").unwrap(), b"one");
+
+    // Materialized / modified inodes are never reclaimed on forget.
+    fx.write(&mut m, "dirty/f.txt", b"edited");
+    let dirty_dir = fx.at(&mut m, "dirty").unwrap();
+    let dirty_f = fx.at(&mut m, "dirty/f.txt").unwrap();
+    m.lookup_count(dirty_dir).unwrap();
+    m.lookup_count(dirty_f).unwrap();
+    m.forget(dirty_f, 1);
+    m.forget(dirty_dir, 1);
+    assert_eq!(fx.read(&mut m, "dirty/f.txt").unwrap(), b"edited");
+}
+
+#[test]
+fn bounded_model_caches_evict_past_capacity() {
+    let mut fx = Fixture::new();
+    let mut dirs = Vec::new();
+    for i in 0..40u32 {
+        let dir_name: &'static str = Box::leak(format!("d{i:02}").into_boxed_str());
+        let file_name: &'static str = Box::leak(format!("f{i:02}.txt").into_boxed_str());
+        let body: &'static [u8] = Box::leak(format!("body-{i}").into_bytes().into_boxed_slice());
+        dirs.push((dir_name, Entry::Dir(vec![(file_name, Entry::File(body))])));
+    }
+    let base = fx.tree(dirs);
+    let (mut m, _) = fx.model(&base);
+    m.cache.trees.set_cap(8);
+    m.cache.set_listings_cap(8);
+    m.cache.sizes.set_cap(8);
+    m.set_base_dirs_cap(8);
+
+    for i in 0..40u32 {
+        let p = format!("d{i:02}/f{i:02}.txt");
+        let ino = fx.at(&mut m, &p).unwrap();
+        let attr = fx.run(&mut m, |m| m.attr(ino)).unwrap();
+        assert_eq!(attr.size, format!("body-{i}").len() as u64);
+    }
+    assert!(m.cache.trees.len() <= 8);
+    assert!(m.cache.listings_len() <= 8);
+    assert!(m.cache.sizes.len() <= 8);
+    assert!(m.base_dirs_len() <= 8);
+    // Evicted entries re-fetch cleanly on demand.
+    assert_eq!(fx.read(&mut m, "d00/f00.txt").unwrap(), b"body-0");
+}

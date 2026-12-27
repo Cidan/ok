@@ -169,12 +169,23 @@ pub fn machine_id(paths: &Paths) -> io::Result<String> {
 struct OkFetch {
     store: Arc<Store>,
     shared: Arc<Shared>,
-    /// Files a prefetch is reading: a read of one waits for it rather than reading it again.
-    inflight: Arc<Mutex<HashMap<[u8; 32], Arc<Done>>>>,
+    /// Files a background prefetch currently tracks, preventing duplicate prefetch tasks.
+    /// Foreground reads coalesce and promote directly in the store's `Batcher`.
+    inflight: Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
 }
 
-/// Whether a prefetch has finished, and the condition its waiting readers wait on.
-type Done = (Mutex<bool>, std::sync::Condvar);
+/// Removes one file ID from `OkFetch::inflight` as soon as its individual prefetch future
+/// finishes or is dropped by timeout.
+struct PrefetchSlot {
+    id: [u8; 32],
+    inflight: Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
+}
+
+impl Drop for PrefetchSlot {
+    fn drop(&mut self) {
+        self.inflight.lock().unwrap().remove(&self.id);
+    }
+}
 
 /// How long a read from ok may take before it fails (`EIO`): what a process reading a file it
 /// never read waits, at most, while ok cannot be reached.
@@ -205,18 +216,8 @@ impl OkFetch {
         Self {
             store,
             shared,
-            inflight: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(std::collections::HashSet::new())),
         }
-    }
-
-    /// Waits (a bounded time) for a prefetch reading `id` to finish.
-    fn await_prefetch(&self, id: &[u8; 32]) {
-        let Some(slot) = self.inflight.lock().unwrap().get(id).cloned() else {
-            return;
-        };
-        let (done, cv) = &*slot;
-        let guard = done.lock().unwrap();
-        let _ = cv.wait_timeout_while(guard, Duration::from_secs(10), |d| !*d);
     }
 }
 
@@ -359,7 +360,6 @@ impl Fetch for OkFetch {
     fn read(&self, id: &FileId, size: u64, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         let shared = self.shared.clone();
         let sid = store_id(id.as_bytes())?;
-        self.await_prefetch(&sid);
         bounded(async move {
             // A small file whose contents are not local is fetched whole, batched with
             // concurrent reads, whether or not its size is known: a presentation knows every
@@ -378,46 +378,38 @@ impl Fetch for OkFetch {
             .filter_map(|(i, size)| store_id(i.as_bytes()).ok().map(|id| (id, *size)))
             .collect();
         files.retain(|(id, _)| !shared.cache.has_file(id));
-        let slot = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         {
             let mut inflight = self.inflight.lock().unwrap();
-            files.retain(|(id, _)| !inflight.contains_key(id));
-            for (id, _) in &files {
-                inflight.insert(*id, slot.clone());
-            }
+            files.retain(|(id, _)| inflight.insert(*id));
         }
         if files.is_empty() {
             return;
         }
-        let ids: Vec<[u8; 32]> = files.iter().map(|(id, _)| *id).collect();
         let inflight = self.inflight.clone();
-        // The small files' contents, in one batch: a size not given is read first (one batch of
-        // manifests; local for sizes already known). A failure only means a later read fetches
-        // the file itself.
+        // The small files' contents, at background priority so foreground reads are never starved.
+        // Each file releases its own inflight slot as soon as it finishes or times out.
         shared::spawn(async move {
-            let reads = futures::future::join_all(files.iter().map(|(id, size)| {
+            let reads = futures::future::join_all(files.into_iter().map(|(id, size)| {
                 let shared = shared.clone();
+                let _slot = PrefetchSlot {
+                    id,
+                    inflight: inflight.clone(),
+                };
                 async move {
+                    let _slot = _slot;
                     let size = match size {
-                        Some(size) => Some(*size),
-                        None => match shared.manifest(*id).await {
+                        Some(size) => Some(size),
+                        None => match shared.manifest_bg(id).await {
                             Ok(Some(m)) => Some(m.size),
                             _ => None,
                         },
                     };
                     if size.is_some_and(|size| size <= max) {
-                        let _ = shared.file(*id).await;
+                        let _ = shared.file_bg(id).await;
                     }
                 }
             }));
             let _ = tokio::time::timeout(FETCH_TIMEOUT, reads).await;
-            let mut map = inflight.lock().unwrap();
-            for id in &ids {
-                map.remove(id);
-            }
-            drop(map);
-            *slot.0.lock().unwrap() = true;
-            slot.1.notify_all();
         });
     }
 }

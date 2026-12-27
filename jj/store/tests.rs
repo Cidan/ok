@@ -1496,6 +1496,226 @@ fn op_frontier_keeps_the_newest() {
     assert_eq!(kept, many[..crate::cache::FRONTIER_MAX].to_vec());
 }
 
+#[test]
+fn batcher_reserves_slots_for_foreground_over_saturated_background() {
+    use crate::batch::FOREGROUND_RESERVE;
+    use crate::batch::MAX_IN_FLIGHT;
+    use crate::batch::Priority;
+    let bg_limit = MAX_IN_FLIGHT - FOREGROUND_RESERVE;
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let started_bg = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started_bg_clone = started_bg.clone();
+    let b: Arc<Batcher<u32, String>> = Batcher::new(
+        "test",
+        1,
+        Box::new(move |keys: Vec<u32>| {
+            let mut rx = release_rx.clone();
+            let started_bg = started_bg_clone.clone();
+            Box::pin(async move {
+                let k = keys[0];
+                if k < 1000 {
+                    started_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = rx.wait_for(|v| *v).await;
+                }
+                Ok(keys.into_iter().map(|k| (k, format!("v{k}"))).collect())
+            })
+        }),
+    );
+    let bg_handles: Vec<_> = (0..(bg_limit as u32 + 4))
+        .map(|k| {
+            let b = b.clone();
+            std::thread::spawn(move || block_on(b.get_with_priority(k, Priority::Background)))
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while started_bg.load(std::sync::atomic::Ordering::SeqCst) < bg_limit {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bg slots never filled"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        started_bg.load(std::sync::atomic::Ordering::SeqCst),
+        bg_limit
+    );
+    let fg = block_on(b.get_with_priority(1001, Priority::Foreground)).unwrap();
+    assert_eq!(fg, Some("v1001".into()));
+    let _ = release_tx.send(true);
+    for h in bg_handles {
+        assert!(h.join().unwrap().unwrap().is_some());
+    }
+}
+
+#[test]
+fn batcher_promotes_queued_background_key_to_foreground() {
+    use crate::batch::FOREGROUND_RESERVE;
+    use crate::batch::MAX_IN_FLIGHT;
+    use crate::batch::Priority;
+    let bg_limit = MAX_IN_FLIGHT - FOREGROUND_RESERVE;
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let started_bg = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started_bg_clone = started_bg.clone();
+    let b: Arc<Batcher<u32, String>> = Batcher::new(
+        "test",
+        1,
+        Box::new(move |keys: Vec<u32>| {
+            let mut rx = release_rx.clone();
+            let started_bg = started_bg_clone.clone();
+            Box::pin(async move {
+                let k = keys[0];
+                if k < bg_limit as u32 {
+                    started_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = rx.wait_for(|v| *v).await;
+                }
+                Ok(keys.into_iter().map(|k| (k, format!("v{k}"))).collect())
+            })
+        }),
+    );
+    let blockers: Vec<_> = (0..bg_limit as u32)
+        .map(|k| {
+            let b = b.clone();
+            std::thread::spawn(move || block_on(b.get_with_priority(k, Priority::Background)))
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while started_bg.load(std::sync::atomic::Ordering::SeqCst) < bg_limit {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let b2 = b.clone();
+    let queued_bg =
+        std::thread::spawn(move || block_on(b2.get_with_priority(500, Priority::Background)));
+    std::thread::sleep(Duration::from_millis(25));
+    let fg = block_on(b.get_with_priority(500, Priority::Foreground)).unwrap();
+    assert_eq!(fg, Some("v500".into()));
+    assert_eq!(queued_bg.join().unwrap().unwrap(), Some("v500".into()));
+    let _ = release_tx.send(true);
+    for h in blockers {
+        assert!(h.join().unwrap().unwrap().is_some());
+    }
+}
+
+#[test]
+fn batcher_prunes_dropped_waiters_before_fetch() {
+    use crate::batch::MAX_IN_FLIGHT;
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started_clone = started.clone();
+    let seen: Calls = Arc::default();
+    let seen_clone = seen.clone();
+    let b: Arc<Batcher<u32, String>> = Batcher::new(
+        "test",
+        1,
+        Box::new(move |keys: Vec<u32>| {
+            let mut rx = release_rx.clone();
+            let started = started_clone.clone();
+            seen_clone.lock().unwrap().push(keys.clone());
+            Box::pin(async move {
+                if keys[0] < MAX_IN_FLIGHT as u32 {
+                    started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = rx.wait_for(|v| *v).await;
+                }
+                Ok(keys.into_iter().map(|k| (k, format!("v{k}"))).collect())
+            })
+        }),
+    );
+    let blockers: Vec<_> = (0..MAX_IN_FLIGHT as u32)
+        .map(|k| {
+            let b = b.clone();
+            std::thread::spawn(move || block_on(b.get(k)))
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while started.load(std::sync::atomic::Ordering::SeqCst) < MAX_IN_FLIGHT {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let b_drop = b.clone();
+    let timed_out = crate::shared::block(async move {
+        tokio::time::timeout(Duration::from_millis(15), b_drop.get(999)).await
+    });
+    assert!(timed_out.is_err());
+    let b_live = b.clone();
+    let live = std::thread::spawn(move || block_on(b_live.get(1000)));
+    std::thread::sleep(Duration::from_millis(15));
+    let _ = release_tx.send(true);
+    for h in blockers {
+        assert!(h.join().unwrap().unwrap().is_some());
+    }
+    assert_eq!(live.join().unwrap().unwrap(), Some("v1000".into()));
+    let fetched: Vec<u32> = seen.lock().unwrap().iter().flatten().copied().collect();
+    assert!(
+        !fetched.contains(&999),
+        "dropped waiter key 999 was fetched"
+    );
+    assert!(fetched.contains(&1000));
+}
+
+#[test]
+fn batcher_recovers_after_panicking_fetch() {
+    let panics = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let panics_clone = panics.clone();
+    let b: Arc<Batcher<u32, String>> = Batcher::new(
+        "test",
+        10,
+        Box::new(move |keys: Vec<u32>| {
+            let should_panic = panics_clone.swap(false, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if should_panic {
+                    panic!("simulated fetch panic");
+                }
+                Ok(keys.into_iter().map(|k| (k, format!("v{k}"))).collect())
+            })
+        }),
+    );
+    let err = block_on(b.get(1)).expect_err("panicking fetch fails its waiter");
+    assert_eq!(err.code(), Code::Internal);
+    assert_eq!(block_on(b.get(1)).unwrap(), Some("v1".into()));
+}
+
+#[test]
+fn async_cache_puts_are_readable_immediately_and_do_not_stall_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_dir = dir.path().to_path_buf();
+    let opts = crate::segments::Options {
+        segment_bytes: 32 << 10,
+        budget: 64 << 10,
+        refresh_every: crate::segments::REFRESH_EVERY,
+    };
+    let cache = Cache::open_with(cache_dir.clone(), opts).unwrap();
+    let mut keys = Vec::new();
+    let c = cache.clone();
+    crate::shared::block(async move {
+        let mut expected = Vec::new();
+        for i in 0..40u32 {
+            let mut body = vec![0u8; 4096];
+            for (j, byte) in body.iter_mut().enumerate() {
+                *byte = ((i as usize * 31 + j * 17) & 0xff) as u8;
+            }
+            let fid = crate::cache::file_id(&body);
+            let mut puts = crate::cache::Puts::default();
+            puts.whole_raw(fid, &body);
+            c.put_all_async(puts).await.unwrap();
+            assert_eq!(c.whole(&fid).as_deref(), Some(body.as_slice()));
+            assert!(c.has_file(&fid));
+            expected.push((fid, body));
+        }
+        let started = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        expected
+    })
+    .into_iter()
+    .for_each(|(fid, body)| keys.push((fid, body)));
+    cache.flush_pending();
+    let (last_fid, last_body) = keys.last().unwrap().clone();
+    drop(cache);
+    let reopened = Cache::open_with(cache_dir, opts).unwrap();
+    assert_eq!(reopened.whole(&last_fid), Some(last_body));
+}
+
 // A file larger than the SCM holds is refused as it is written, and nothing of it is staged as a
 // file — a staged file the SCM refuses would fail every publish after it.
 #[test]

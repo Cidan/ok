@@ -76,11 +76,11 @@ pub async fn commits(
         }
         puts.object(key, canonical.clone());
         if puts.bytes() > FLUSH_BYTES {
-            flush(cache, &mut puts)?;
+            flush(cache, &mut puts).await?;
         }
         out.insert(key, canonical);
     }
-    flush(cache, &mut puts)?;
+    flush(cache, &mut puts).await?;
     Ok(out)
 }
 
@@ -121,20 +121,21 @@ pub async fn operations(
         }
         puts.object(key, canonical.clone());
         if puts.bytes() > FLUSH_BYTES {
-            flush(cache, &mut puts)?;
+            flush(cache, &mut puts).await?;
         }
         out.insert(key, canonical);
     }
-    flush(cache, &mut puts)?;
+    flush(cache, &mut puts).await?;
     Ok((out, ops))
 }
 
 /// How much a stream gathers before it writes to the cache: a write is one append.
 const FLUSH_BYTES: usize = 4 << 20;
 
-fn flush(cache: &Cache, puts: &mut Puts) -> Result<(), Status> {
+async fn flush(cache: &Cache, puts: &mut Puts) -> Result<(), Status> {
     cache
-        .put_all(&std::mem::take(puts))
+        .put_all_async(std::mem::take(puts))
+        .await
         .map_err(|e| Status::internal(format!("local cache: {e}")))
 }
 
@@ -396,13 +397,13 @@ pub(crate) async fn tree_closure(
             puts.object(key, canonical);
         }
         if puts.bytes() > FLUSH_BYTES {
-            flush(&shared.cache, &mut puts)?;
+            flush(&shared.cache, &mut puts).await?;
         }
     }
     for (id, canonical) in waiting.drain() {
         puts.object(Key::new(Kind::Tree, id), canonical);
     }
-    flush(&shared.cache, &mut puts)?;
+    flush(&shared.cache, &mut puts).await?;
     if !with_files {
         return Ok(());
     }

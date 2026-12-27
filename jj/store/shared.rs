@@ -22,6 +22,7 @@ use tokio::runtime::Runtime;
 use tonic::Status;
 
 use crate::batch::Batcher;
+use crate::batch::Priority;
 use crate::cache::Cache;
 use crate::cache::Manifest;
 use crate::cache::Puts;
@@ -38,8 +39,9 @@ use crate::ids::kind_to_wire;
 use crate::outbox::Outbox;
 
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8));
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(workers)
         .thread_name("ok-store")
         .enable_all()
         .build()
@@ -228,6 +230,19 @@ impl Shared {
     /// A file's manifest, with every chunk it names readable locally: from the cache, the
     /// outbox, or the server (streamed into the cache, batched with concurrent reads).
     pub async fn file(self: &Arc<Self>, id: Id) -> Result<Option<Manifest>, Status> {
+        self.file_with_priority(id, Priority::Foreground).await
+    }
+
+    /// Background-priority variant of [`Self::file`] for speculative directory prefetches.
+    pub async fn file_bg(self: &Arc<Self>, id: Id) -> Result<Option<Manifest>, Status> {
+        self.file_with_priority(id, Priority::Background).await
+    }
+
+    async fn file_with_priority(
+        self: &Arc<Self>,
+        id: Id,
+        priority: Priority,
+    ) -> Result<Option<Manifest>, Status> {
         if let Some(m) = self.cache.file(&id) {
             return Ok(Some(m));
         }
@@ -235,8 +250,10 @@ impl Shared {
             return Ok(Some(m));
         }
         let since = std::time::Instant::now();
-        let got = self.files.get(id).await;
-        self.waited(since);
+        let got = self.files.get_with_priority(id, priority).await;
+        if priority == Priority::Foreground {
+            self.waited(since);
+        }
         got
     }
 
@@ -261,6 +278,19 @@ impl Shared {
     /// A file's manifest — its size and its chunks — whether or not its chunks are local: from
     /// the cache, the outbox, or the server's manifest-only read, batched with concurrent ones.
     pub async fn manifest(self: &Arc<Self>, id: Id) -> Result<Option<Manifest>, Status> {
+        self.manifest_with_priority(id, Priority::Foreground).await
+    }
+
+    /// Background-priority variant of [`Self::manifest`] for speculative directory prefetches.
+    pub async fn manifest_bg(self: &Arc<Self>, id: Id) -> Result<Option<Manifest>, Status> {
+        self.manifest_with_priority(id, Priority::Background).await
+    }
+
+    async fn manifest_with_priority(
+        self: &Arc<Self>,
+        id: Id,
+        priority: Priority,
+    ) -> Result<Option<Manifest>, Status> {
         if let Some(m) = self.cache.manifest(&id) {
             return Ok(Some(m));
         }
@@ -268,8 +298,10 @@ impl Shared {
             return Ok(Some(m));
         }
         let since = std::time::Instant::now();
-        let got = self.manifests.get(id).await;
-        self.waited(since);
+        let got = self.manifests.get_with_priority(id, priority).await;
+        if priority == Priority::Foreground {
+            self.waited(since);
+        }
         got
     }
 
@@ -438,7 +470,7 @@ pub(crate) async fn ensure_dictionary(
         .await?
         .into_inner();
     cache
-        .put_dictionary(id, &d.body)
+        .put_dictionary_async(id, d.body)
         .map_err(|e| Status::data_loss(format!("dictionary {id} from the SCM: {e}")))
 }
 
@@ -567,7 +599,7 @@ async fn read_objects(
         puts.object(key, canonical.clone());
         found.insert(key, canonical);
     }
-    cache.put_all(&puts).map_err(io_status)?;
+    cache.put_all_async(puts).await.map_err(io_status)?;
     Ok(found)
 }
 
@@ -797,7 +829,7 @@ async fn fetch_chunks(
             found.insert(*read, data);
         }
     }
-    cache.put_all(&puts).map_err(io_status)?;
+    cache.put_all_async(puts).await.map_err(io_status)?;
     Ok(found)
 }
 
@@ -828,7 +860,7 @@ fn tree_sizes_batcher(client: Client, cache: Arc<Cache>) -> Arc<Batcher<Id, Tree
                     puts.sizes(id, m.record);
                     found.insert(id, sizes);
                 }
-                cache.put_all(&puts).map_err(io_status)?;
+                cache.put_all_async(puts).await.map_err(io_status)?;
                 Ok(found)
             })
         }),
@@ -917,7 +949,7 @@ fn manifest_batcher(client: Client, cache: Arc<Cache>) -> Arc<Batcher<Id, Manife
                         found.insert(manifest.id, manifest);
                     }
                 }
-                cache.put_all(&puts).map_err(io_status)?;
+                cache.put_all_async(puts).await.map_err(io_status)?;
                 Ok(found)
             })
         }),
@@ -1017,12 +1049,13 @@ fn file_batcher(client: Client, cache: Arc<Cache>) -> Arc<Batcher<Id, Manifest>>
                         found.insert(manifest.id, manifest);
                         if puts.bytes() > 8 << 20 {
                             cache
-                                .put_all(&std::mem::take(&mut puts))
+                                .put_all_async(std::mem::take(&mut puts))
+                                .await
                                 .map_err(io_status)?;
                         }
                     }
                 }
-                cache.put_all(&puts).map_err(io_status)?;
+                cache.put_all_async(puts).await.map_err(io_status)?;
                 if let Some((manifest, _)) = current {
                     return Err(Status::data_loss(format!(
                         "the SCM ended file {} before its last chunk",

@@ -35,10 +35,13 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::Weak;
+use std::sync::mpsc;
 
 use ok_encoding::Hasher;
 use ok_encoding::Kind;
 use ok_encoding::TreeSizes;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 
 use crate::ids::Id;
 use crate::ids::Key;
@@ -63,6 +66,12 @@ pub const LAYERS_MAX: usize = 64;
 
 /// What the cache keeps decoded in memory, by bytes.
 const DECODED_BYTES: usize = 64 << 20;
+
+/// Maximum pending asynchronous cache writes buffered in memory before applying async backpressure.
+const MAX_PENDING_KIB: usize = 128 << 10;
+
+/// Upper bound on bytes coalesced into a single background segment append.
+const COALESCE_MAX_BYTES: usize = 32 << 20;
 
 /// The entry kinds that are not objects': a file of one chunk, whole; a chunk; a manifest; a
 /// tree's sizes alone. Objects are stored under their own kind bytes.
@@ -145,11 +154,181 @@ pub fn canonical_id(kind: Kind, canonical: &[u8]) -> Option<Id> {
 }
 
 pub struct Cache {
+    inner: Arc<CacheInner>,
+    tx: Mutex<Option<mpsc::Sender<WriteJob>>>,
+    writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+    budget: Arc<Semaphore>,
+}
+
+struct CacheInner {
     dir: PathBuf,
     segments: Segments,
     decoded: Mutex<Decoded>,
     /// The dictionaries read, ready to decode with, by ID.
     dictionaries: Mutex<HashMap<u32, Arc<DictionaryDecoder>>>,
+    /// Entries queued for asynchronous segment persistence, visible immediately to reads.
+    pending: Mutex<Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    next_seq: u64,
+    objects: HashMap<Key, (Vec<u8>, u64)>,
+    trees: HashMap<Id, (Vec<u8>, Vec<u8>, u64)>,
+    wholes: HashMap<Id, (Stored, usize, u64)>,
+    wholes_by_chunk: HashMap<Id, (Stored, usize, u64)>,
+    chunks: HashMap<Id, (Stored, usize, u64)>,
+    manifests: HashMap<Id, (Manifest, u64)>,
+    sizes: HashMap<Id, (Vec<u8>, u64)>,
+}
+
+impl Pending {
+    fn insert(&mut self, p: &Puts) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        for (k, canonical) in &p.objects {
+            self.objects.insert(*k, (canonical.clone(), seq));
+        }
+        for (id, canonical, sizes) in &p.trees {
+            self.trees
+                .insert(*id, (canonical.clone(), sizes.clone(), seq));
+        }
+        for (file, chunk, stored, raw_len) in &p.wholes {
+            self.wholes.insert(*file, (stored.clone(), *raw_len, seq));
+            self.wholes_by_chunk
+                .insert(*chunk, (stored.clone(), *raw_len, seq));
+        }
+        for (id, stored, raw_len) in &p.chunks {
+            self.chunks.insert(*id, (stored.clone(), *raw_len, seq));
+        }
+        for m in &p.manifests {
+            self.manifests.insert(m.id, (m.clone(), seq));
+        }
+        for (tree, record) in &p.sizes {
+            self.sizes.insert(*tree, (record.clone(), seq));
+        }
+        seq
+    }
+
+    fn evict(&mut self, p: &Puts, max_seq: u64) {
+        if self.next_seq == max_seq {
+            self.objects.clear();
+            self.trees.clear();
+            self.wholes.clear();
+            self.wholes_by_chunk.clear();
+            self.chunks.clear();
+            self.manifests.clear();
+            self.sizes.clear();
+            return;
+        }
+        for (k, _) in &p.objects {
+            if self.objects.get(k).is_some_and(|e| e.1 <= max_seq) {
+                self.objects.remove(k);
+            }
+        }
+        for (id, _, _) in &p.trees {
+            if self.trees.get(id).is_some_and(|e| e.2 <= max_seq) {
+                self.trees.remove(id);
+            }
+        }
+        for (file, chunk, ..) in &p.wholes {
+            if self.wholes.get(file).is_some_and(|e| e.2 <= max_seq) {
+                self.wholes.remove(file);
+            }
+            if self
+                .wholes_by_chunk
+                .get(chunk)
+                .is_some_and(|e| e.2 <= max_seq)
+            {
+                self.wholes_by_chunk.remove(chunk);
+            }
+        }
+        for (id, ..) in &p.chunks {
+            if self.chunks.get(id).is_some_and(|e| e.2 <= max_seq) {
+                self.chunks.remove(id);
+            }
+        }
+        for m in &p.manifests {
+            if self.manifests.get(&m.id).is_some_and(|e| e.1 <= max_seq) {
+                self.manifests.remove(&m.id);
+            }
+        }
+        for (tree, _) in &p.sizes {
+            if self.sizes.get(tree).is_some_and(|e| e.1 <= max_seq) {
+                self.sizes.remove(tree);
+            }
+        }
+    }
+}
+
+enum WriteJob {
+    Put {
+        seq: u64,
+        puts: Puts,
+        _permit: OwnedSemaphorePermit,
+    },
+    Dictionary {
+        id: u32,
+        body: Vec<u8>,
+    },
+    Flush(mpsc::SyncSender<()>),
+}
+
+fn writer_loop(inner: Arc<CacheInner>, rx: mpsc::Receiver<WriteJob>) {
+    while let Ok(job) = rx.recv() {
+        let mut merged = Puts::default();
+        let mut max_seq = 0u64;
+        let mut permits: Vec<OwnedSemaphorePermit> = Vec::new();
+        let mut flushes: Vec<mpsc::SyncSender<()>> = Vec::new();
+        let mut dicts: Vec<(u32, Vec<u8>)> = Vec::new();
+
+        let mut next_job = Some(job);
+        while let Some(j) = next_job {
+            match j {
+                WriteJob::Put { seq, puts, _permit } => {
+                    merged.extend(puts);
+                    max_seq = max_seq.max(seq);
+                    permits.push(_permit);
+                }
+                WriteJob::Dictionary { id, body } => dicts.push((id, body)),
+                WriteJob::Flush(tx) => flushes.push(tx),
+            }
+            next_job = if merged.bytes() < COALESCE_MAX_BYTES {
+                rx.try_recv().ok()
+            } else {
+                None
+            };
+        }
+        for (id, body) in dicts {
+            let key = dictionary_key(id);
+            let index = [key];
+            if let Err(e) = inner.append(&[NewEntry {
+                key: Some(key),
+                ..raw_entry(DICTIONARY, &body, &index)
+            }]) {
+                eprintln!("ok-store: cache dictionary {id} write failed: {e}");
+            }
+        }
+        if !merged.is_empty() {
+            if let Err(e) = inner.put_all_sync(&merged) {
+                eprintln!("ok-store: cache write failed: {e}");
+            }
+            inner.pending.lock().unwrap().evict(&merged, max_seq);
+        }
+        drop(permits);
+        for tx in flushes {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        self.tx.lock().unwrap().take();
+        if let Some(h) = self.writer.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// A decoder holding one dictionary, and when its entry was last marked used.
@@ -211,54 +390,84 @@ impl Cache {
             return Ok(c);
         }
         retire_legacy(&dir);
-        let cache = Arc::new(Self {
+        let inner = Arc::new(CacheInner {
             segments: Segments::open(dir.join("segments"), opts)?,
             decoded: Mutex::new(Decoded::default()),
             dictionaries: Mutex::new(HashMap::new()),
+            pending: Mutex::new(Pending::default()),
             dir: dir.clone(),
+        });
+        let (tx, rx) = mpsc::channel();
+        let writer_inner = inner.clone();
+        let writer = std::thread::Builder::new()
+            .name("ok-cache-writer".into())
+            .spawn(move || writer_loop(writer_inner, rx))?;
+        let cache = Arc::new(Self {
+            inner,
+            tx: Mutex::new(Some(tx)),
+            writer: Mutex::new(Some(writer)),
+            budget: Arc::new(Semaphore::new(MAX_PENDING_KIB)),
         });
         open.insert(dir, Arc::downgrade(&cache));
         Ok(cache)
     }
 
+    /// Waits for all queued asynchronous cache writes to reach disk.
+    pub fn flush_pending(&self) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let sent = self
+            .tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|ch| ch.send(WriteJob::Flush(tx)).is_ok());
+        if sent {
+            let _ = rx.recv();
+        }
+    }
+
     /// The cache's directory.
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.inner.dir
     }
 
     /// The bytes the cache's segments hold.
     pub fn bytes(&self) -> u64 {
-        self.segments.bytes()
+        self.flush_pending();
+        self.inner.segments.bytes()
     }
 
     /// How many entries of a kind the cache holds — `Kind::Operation as u8`, say — counting every
     /// entry of every segment: for tests and diagnostics.
     pub fn count(&self, kind: u8) -> usize {
-        self.segments.census().get(&kind).map_or(0, |c| c.0)
+        self.flush_pending();
+        self.inner.segments.census().get(&kind).map_or(0, |c| c.0)
     }
 
     /// Bytes this process holds decoded, the read marked in the segments while it counts.
     fn remembered(&self, tag: &(u8, Id), kinds: &[u8]) -> Option<Vec<u8>> {
         let (b, mark) = self
+            .inner
             .decoded
             .lock()
             .unwrap()
-            .get(tag, self.segments.epoch())?;
+            .get(tag, self.inner.segments.epoch())?;
         if mark {
-            self.segments.touch(&tag.1, kinds);
+            self.inner.segments.touch(&tag.1, kinds);
         }
         Some(b.to_vec())
     }
 
     fn remember(&self, tag: (u8, Id), b: &[u8]) {
-        self.decoded
+        self.inner
+            .decoded
             .lock()
             .unwrap()
-            .put(tag, b, self.segments.epoch());
+            .put(tag, b, self.inner.segments.epoch());
     }
 
     fn append(&self, entries: &[NewEntry]) -> io::Result<()> {
-        self.segments.append(entries, &Policy { cache: self })
+        self.inner.append(entries)
     }
 
     /// An object's canonical bytes, if cached and intact.
@@ -267,12 +476,24 @@ impl Cache {
         if let Some(b) = self.remembered(&tag, &[key.kind as u8]) {
             return Some(b);
         }
+        {
+            let pending = self.inner.pending.lock().unwrap();
+            if let Some((canonical, _)) = pending.objects.get(&key) {
+                return Some(canonical.clone());
+            }
+            if key.kind == Kind::Tree
+                && let Some((canonical, _, _)) = pending.trees.get(&key.id)
+            {
+                return Some(canonical.clone());
+            }
+        }
         let mut found = None;
-        self.segments.get(&key.id, &mut |e| {
+        self.inner.segments.get(&key.id, &mut |e| {
             if e.kind != key.kind as u8 {
                 return false;
             }
             match self
+                .inner
                 .decode(e)
                 .filter(|b| canonical_id(key.kind, b) == Some(key.id))
             {
@@ -333,12 +554,28 @@ impl Cache {
         if let Some(b) = self.remembered(&tag, &[CHUNK, WHOLE]) {
             return Some(b);
         }
+        let pending_hit = {
+            let pending = self.inner.pending.lock().unwrap();
+            pending
+                .chunks
+                .get(id)
+                .or_else(|| pending.wholes_by_chunk.get(id))
+                .map(|(stored, raw_len, _)| (stored.clone(), *raw_len))
+        };
+        if let Some((stored, raw_len)) = pending_hit
+            && let Some(b) = self
+                .decode_stored(&stored, raw_len)
+                .filter(|b| chunk_id(b) == *id)
+        {
+            self.remember(tag, &b);
+            return Some(b);
+        }
         let mut found = None;
-        self.segments.get(id, &mut |e| {
+        self.inner.segments.get(id, &mut |e| {
             if e.kind != CHUNK && e.kind != WHOLE {
                 return false;
             }
-            match self.decode(e).filter(|b| chunk_id(b) == *id) {
+            match self.inner.decode(e).filter(|b| chunk_id(b) == *id) {
                 Some(b) => {
                     found = Some(b);
                     true
@@ -355,18 +592,31 @@ impl Cache {
     /// Whether the cache holds a chunk, as far as it has seen: it may miss one another process
     /// cached a moment ago. For staging, where a miss costs only staging it again.
     pub fn holds_chunk(&self, id: &Id) -> bool {
-        self.decoded.lock().unwrap().contains(&(CHUNK, *id))
-            || self
-                .segments
-                .peek(id, &mut |e| e.kind == CHUNK || e.kind == WHOLE)
-                .is_some()
+        if self.inner.decoded.lock().unwrap().contains(&(CHUNK, *id)) {
+            return true;
+        }
+        {
+            let pending = self.inner.pending.lock().unwrap();
+            if pending.chunks.contains_key(id) || pending.wholes_by_chunk.contains_key(id) {
+                return true;
+            }
+        }
+        self.inner
+            .segments
+            .peek(id, &mut |e| e.kind == CHUNK || e.kind == WHOLE)
+            .is_some()
     }
 
     /// Whether the cache holds a file — whole, or its manifest and every chunk — as holds_chunk
     /// sees.
     pub fn holds_file(&self, id: &Id) -> bool {
-        if self.decoded.lock().unwrap().contains(&(WHOLE, *id))
-            || self.segments.peek(id, &mut |e| e.kind == WHOLE).is_some()
+        if self.inner.decoded.lock().unwrap().contains(&(WHOLE, *id))
+            || self.inner.pending.lock().unwrap().wholes.contains_key(id)
+            || self
+                .inner
+                .segments
+                .peek(id, &mut |e| e.kind == WHOLE)
+                .is_some()
         {
             return true;
         }
@@ -375,11 +625,19 @@ impl Cache {
     }
 
     pub fn has_chunk(&self, id: &Id) -> bool {
-        self.decoded.lock().unwrap().contains(&(CHUNK, *id))
-            || self
-                .segments
-                .get(id, &mut |e| e.kind == CHUNK || e.kind == WHOLE)
-                .is_some()
+        if self.inner.decoded.lock().unwrap().contains(&(CHUNK, *id)) {
+            return true;
+        }
+        {
+            let pending = self.inner.pending.lock().unwrap();
+            if pending.chunks.contains_key(id) || pending.wholes_by_chunk.contains_key(id) {
+                return true;
+            }
+        }
+        self.inner
+            .segments
+            .get(id, &mut |e| e.kind == CHUNK || e.kind == WHOLE)
+            .is_some()
     }
 
     /// Caches a chunk after checking it hashes to its ID, compressed.
@@ -433,8 +691,9 @@ impl Cache {
 
     /// Whether a dictionary is cached (not read, nor checked).
     pub fn has_dictionary(&self, id: u32) -> bool {
-        self.dictionaries.lock().unwrap().contains_key(&id)
+        self.inner.dictionaries.lock().unwrap().contains_key(&id)
             || self
+                .inner
                 .segments
                 .get(&dictionary_key(id), &mut |e| e.kind == DICTIONARY)
                 .is_some()
@@ -442,23 +701,309 @@ impl Cache {
 
     /// Caches a dictionary, after checking it is one and carries `id`.
     pub fn put_dictionary(&self, id: u32, body: &[u8]) -> io::Result<()> {
-        let dict = ruzstd::decoding::Dictionary::decode_dict(body).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("dictionary {id}: {e}"))
-        })?;
-        if dict.id != id {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("dictionary {id} names itself {}", dict.id),
-            ));
-        }
+        let dict = decode_checked_dictionary(id, body)?;
         let key = dictionary_key(id);
         let index = [key];
         self.append(&[NewEntry {
             key: Some(key),
             ..raw_entry(DICTIONARY, body, &index)
         }])?;
-        self.ready(id, dict);
+        self.inner.ready(id, dict);
         Ok(())
+    }
+
+    /// Validates a dictionary, makes it immediately available in memory, and persists it to
+    /// segments asynchronously off the Tokio runtime.
+    pub fn put_dictionary_async(&self, id: u32, body: Vec<u8>) -> io::Result<()> {
+        let dict = decode_checked_dictionary(id, &body)?;
+        self.inner.ready(id, dict);
+        let sent = self
+            .tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| tx.send(WriteJob::Dictionary { id, body }).is_ok());
+        if !sent {
+            return Err(io::Error::other("cache writer stopped"));
+        }
+        Ok(())
+    }
+
+    /// Bytes as kept, decoded to `raw_len`: with the cache's dictionaries for a dictionary's.
+    pub fn decode_stored(&self, stored: &Stored, raw_len: usize) -> Option<Vec<u8>> {
+        self.inner.decode(&Entry::detached(
+            stored.codec,
+            stored.dict,
+            raw_len as u64,
+            stored.data.clone(),
+        ))
+    }
+
+    /// A file of one chunk's contents, if cached whole and intact.
+    pub fn whole(&self, file: &Id) -> Option<Vec<u8>> {
+        let tag = (WHOLE, *file);
+        if let Some(b) = self.remembered(&tag, &[WHOLE]) {
+            return Some(b);
+        }
+        let pending_hit = self
+            .inner
+            .pending
+            .lock()
+            .unwrap()
+            .wholes
+            .get(file)
+            .map(|(stored, raw_len, _)| (stored.clone(), *raw_len));
+        if let Some((stored, raw_len)) = pending_hit
+            && let Some(b) = self
+                .decode_stored(&stored, raw_len)
+                .filter(|b| file_id(b) == *file)
+        {
+            self.remember(tag, &b);
+            return Some(b);
+        }
+        let mut found = None;
+        self.inner.segments.get(file, &mut |e| {
+            if e.kind != WHOLE {
+                return false;
+            }
+            match self.inner.decode(e).filter(|b| file_id(b) == *file) {
+                Some(b) => {
+                    found = Some(b);
+                    true
+                }
+                None => false,
+            }
+        })?;
+        let b = found?;
+        self.remember(tag, &b);
+        Some(b)
+    }
+
+    /// A file's manifest, if cached and every chunk it names is cached too: a whole file's is its
+    /// one chunk. A manifest stored from a manifest-only read, before its chunks, is not one
+    /// until they are ([`Cache::manifest`] reads it).
+    pub fn file(&self, id: &Id) -> Option<Manifest> {
+        if let Some(raw) = self.whole(id) {
+            let m = Manifest::whole(*id, &raw);
+            // Its one chunk is read next, by its chunk's ID: already decoded and checked.
+            if let [(c, _)] = m.chunks.as_slice() {
+                self.remember((CHUNK, *c), &raw);
+            }
+            return Some(m);
+        }
+        let m = self.stored_manifest(id)?;
+        m.chunks.iter().all(|(c, _)| self.has_chunk(c)).then_some(m)
+    }
+
+    /// Whether a file's contents are all cached (not read, nor checked).
+    pub fn has_file(&self, id: &Id) -> bool {
+        if self.inner.decoded.lock().unwrap().contains(&(WHOLE, *id))
+            || self.inner.pending.lock().unwrap().wholes.contains_key(id)
+            || self
+                .inner
+                .segments
+                .get(id, &mut |e| e.kind == WHOLE)
+                .is_some()
+        {
+            return true;
+        }
+        self.stored_manifest(id)
+            .is_some_and(|m| m.chunks.iter().all(|(c, _)| self.has_chunk(c)))
+    }
+
+    /// A file's manifest, if cached, whether or not its chunks are: what a manifest-only read
+    /// (okfs's sizes, and its ranged reads) stores; a whole file's is its one chunk.
+    pub fn manifest(&self, id: &Id) -> Option<Manifest> {
+        if let Some(m) = self.stored_manifest(id) {
+            return Some(m);
+        }
+        self.whole(id).map(|raw| Manifest::whole(*id, &raw))
+    }
+
+    fn stored_manifest(&self, id: &Id) -> Option<Manifest> {
+        self.manifest_in(id, false)
+    }
+
+    /// A manifest the segments hold: peeked (no look again on a miss) or got.
+    fn manifest_in(&self, id: &Id, peek: bool) -> Option<Manifest> {
+        if let Some((m, _)) = self.inner.pending.lock().unwrap().manifests.get(id) {
+            return Some(m.clone());
+        }
+        let mut found = None;
+        let mut accept = |e: &crate::segments::Entry| {
+            if e.kind != MANIFEST || e.key != Some(*id) {
+                return false;
+            }
+            match Manifest::decode(&e.data).filter(|m| m.id == *id) {
+                Some(m) => {
+                    found = Some(m);
+                    true
+                }
+                None => false,
+            }
+        };
+        if peek {
+            self.inner.segments.peek(id, &mut accept)?;
+        } else {
+            self.inner.segments.get(id, &mut accept)?;
+        }
+        found
+    }
+
+    /// Caches a manifest. A file of one chunk whose chunk is cached is kept whole instead.
+    pub fn put_file(&self, m: &Manifest) -> io::Result<()> {
+        if let [(c, _)] = m.chunks.as_slice()
+            && let Some(raw) = self.chunk(c)
+            && file_id(&raw) == m.id
+        {
+            return self.put_whole(&m.id, &raw);
+        }
+        let data = m.encode();
+        let index = [m.id];
+        self.append(&[NewEntry {
+            key: Some(m.id),
+            ..raw_entry(MANIFEST, &data, &index)
+        }])
+    }
+
+    /// A tree's sizes record (docs/scm.md, "Tree sizes"), if cached and well formed: with
+    /// its tree, or alone. The SCM derives it, so it cannot be checked against the tree's ID;
+    /// where it is used, its entry count is checked against the tree's (`Shared::tree_sizes`).
+    pub fn tree_sizes(&self, tree: &Id) -> Option<TreeSizes> {
+        {
+            let pending = self.inner.pending.lock().unwrap();
+            if let Some((record, _)) = pending.sizes.get(tree)
+                && let Ok(s) = ok_encoding::decode_tree_sizes(record)
+            {
+                return Some(s);
+            }
+            if let Some((_, record, _)) = pending.trees.get(tree)
+                && let Ok(s) = ok_encoding::decode_tree_sizes(record)
+            {
+                return Some(s);
+            }
+        }
+        let mut found = None;
+        self.inner.segments.get(tree, &mut |e| {
+            let record = match e.kind {
+                k if k == Kind::Tree as u8 && !e.trailer.is_empty() => {
+                    if !self
+                        .inner
+                        .decode(e)
+                        .is_some_and(|b| canonical_id(Kind::Tree, &b) == Some(*tree))
+                    {
+                        return false;
+                    }
+                    &e.trailer
+                }
+                SIZES if e.key == Some(*tree) => &e.data,
+                _ => return false,
+            };
+            match ok_encoding::decode_tree_sizes(record) {
+                Ok(s) => {
+                    found = Some(s);
+                    true
+                }
+                Err(_) => false,
+            }
+        })?;
+        found
+    }
+
+    /// Caches a tree's sizes record, alone, after checking it decodes.
+    pub fn put_tree_sizes(&self, tree: &Id, record: &[u8]) -> io::Result<()> {
+        sizes_record(tree, record)?;
+        let index = [*tree];
+        self.append(&[NewEntry {
+            key: Some(*tree),
+            ..raw_entry(SIZES, record, &index)
+        }])
+    }
+
+    /// Registers an outbox whose entries — and what they reference — must survive retirement.
+    pub fn register_outbox(&self, outbox: &Path) -> io::Result<()> {
+        let dir = self.inner.dir.join("outboxes");
+        fs::create_dir_all(&dir)?;
+        let path = outbox.to_string_lossy().into_owned();
+        let name = &blake3::hash(path.as_bytes()).to_hex()[..16];
+        let file = dir.join(name);
+        if fs::read_to_string(&file).is_ok_and(|p| p == path) {
+            return Ok(());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        tmp.write_all(path.as_bytes())?;
+        tmp.persist(file).map(|_| ()).map_err(|e| e.error)
+    }
+
+    /// Operations whose whole ancestry the cache received (`op_frontier`, newest first): a fetch
+    /// of missing operations names them as held, so the server sends only what lies beyond them.
+    /// Eviction may since have taken some of their ancestors; a read that then misses one reads
+    /// it directly.
+    pub fn op_frontier(&self) -> Vec<Id> {
+        self.ids("op_frontier")
+    }
+
+    /// Adds operations whose whole ancestry is now cached to the front of the frontier, keeping
+    /// the newest FRONTIER_MAX. Concurrent writers each replace the file whole; one's additions
+    /// may be lost, which costs only a larger fetch later.
+    pub fn add_op_frontier(&self, ops: &[Id]) -> io::Result<()> {
+        self.add_ids("op_frontier", ops, FRONTIER_MAX)
+    }
+
+    /// Checkout layers whose records the cache took in (`checkout_layers`, newest first): a
+    /// checkout read names them as held, so the SCM sends only the layers beyond them (docs/scm.md,
+    /// "Checkouts"). Eviction may since have taken some of their records; a read that then misses
+    /// one reads it directly.
+    pub fn checkout_layers(&self) -> Vec<Id> {
+        self.ids("checkout_layers")
+    }
+
+    /// Adds checkout layers whose records are now cached, keeping the newest LAYERS_MAX, as
+    /// `add_op_frontier` keeps operations.
+    pub fn add_checkout_layers(&self, layers: &[Id]) -> io::Result<()> {
+        self.add_ids("checkout_layers", layers, LAYERS_MAX)
+    }
+
+    fn ids(&self, name: &str) -> Vec<Id> {
+        let Ok(b) = fs::read(self.inner.dir.join(name)) else {
+            return Vec::new();
+        };
+        b.as_chunks::<32>().0.to_vec()
+    }
+
+    fn add_ids(&self, name: &str, ids: &[Id], max: usize) -> io::Result<()> {
+        let mut out: Vec<Id> = Vec::with_capacity(max);
+        for id in ids.iter().chain(self.ids(name).iter()) {
+            if out.len() == max {
+                break;
+            }
+            if !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.inner.dir)?;
+        tmp.write_all(&out.concat())?;
+        tmp.persist(self.inner.dir.join(name))
+            .map(|_| ())
+            .map_err(|e| e.error)
+    }
+}
+
+fn decode_checked_dictionary(id: u32, body: &[u8]) -> io::Result<ruzstd::decoding::Dictionary> {
+    let dict = ruzstd::decoding::Dictionary::decode_dict(body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("dictionary {id}: {e}")))?;
+    if dict.id != id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("dictionary {id} names itself {}", dict.id),
+        ));
+    }
+    Ok(dict)
+}
+
+impl CacheInner {
+    fn append(&self, entries: &[NewEntry]) -> io::Result<()> {
+        self.segments.append(entries, &Policy { cache: self })
     }
 
     /// A dictionary ready to decode with: read before in this process, or from the segments.
@@ -496,16 +1041,6 @@ impl Cache {
             .entry(id)
             .or_insert(d)
             .clone()
-    }
-
-    /// Bytes as kept, decoded to `raw_len`: with the cache's dictionaries for a dictionary's.
-    pub fn decode_stored(&self, stored: &Stored, raw_len: usize) -> Option<Vec<u8>> {
-        self.decode(&Entry::detached(
-            stored.codec,
-            stored.dict,
-            raw_len as u64,
-            stored.data.clone(),
-        ))
     }
 
     /// An entry's bytes, decoded; None if they do not decode to their length, or name a
@@ -547,164 +1082,6 @@ impl Cache {
         }
     }
 
-    /// A file of one chunk's contents, if cached whole and intact.
-    pub fn whole(&self, file: &Id) -> Option<Vec<u8>> {
-        let tag = (WHOLE, *file);
-        if let Some(b) = self.remembered(&tag, &[WHOLE]) {
-            return Some(b);
-        }
-        let mut found = None;
-        self.segments.get(file, &mut |e| {
-            if e.kind != WHOLE {
-                return false;
-            }
-            match self.decode(e).filter(|b| file_id(b) == *file) {
-                Some(b) => {
-                    found = Some(b);
-                    true
-                }
-                None => false,
-            }
-        })?;
-        let b = found?;
-        self.remember(tag, &b);
-        Some(b)
-    }
-
-    /// A file's manifest, if cached and every chunk it names is cached too: a whole file's is its
-    /// one chunk. A manifest stored from a manifest-only read, before its chunks, is not one
-    /// until they are ([`Cache::manifest`] reads it).
-    pub fn file(&self, id: &Id) -> Option<Manifest> {
-        if let Some(raw) = self.whole(id) {
-            let m = Manifest::whole(*id, &raw);
-            // Its one chunk is read next, by its chunk's ID: already decoded and checked.
-            if let [(c, _)] = m.chunks.as_slice() {
-                self.remember((CHUNK, *c), &raw);
-            }
-            return Some(m);
-        }
-        let m = self.stored_manifest(id)?;
-        m.chunks.iter().all(|(c, _)| self.has_chunk(c)).then_some(m)
-    }
-
-    /// Whether a file's contents are all cached (not read, nor checked).
-    pub fn has_file(&self, id: &Id) -> bool {
-        if self.decoded.lock().unwrap().contains(&(WHOLE, *id))
-            || self.segments.get(id, &mut |e| e.kind == WHOLE).is_some()
-        {
-            return true;
-        }
-        self.stored_manifest(id)
-            .is_some_and(|m| m.chunks.iter().all(|(c, _)| self.has_chunk(c)))
-    }
-
-    /// A file's manifest, if cached, whether or not its chunks are: what a manifest-only read
-    /// (okfs's sizes, and its ranged reads) stores; a whole file's is its one chunk.
-    pub fn manifest(&self, id: &Id) -> Option<Manifest> {
-        if let Some(m) = self.stored_manifest(id) {
-            return Some(m);
-        }
-        self.whole(id).map(|raw| Manifest::whole(*id, &raw))
-    }
-
-    fn stored_manifest(&self, id: &Id) -> Option<Manifest> {
-        self.manifest_in(id, false)
-    }
-
-    /// A manifest the segments hold: peeked (no look again on a miss) or got.
-    fn manifest_in(&self, id: &Id, peek: bool) -> Option<Manifest> {
-        let mut found = None;
-        let mut accept = |e: &crate::segments::Entry| {
-            if e.kind != MANIFEST || e.key != Some(*id) {
-                return false;
-            }
-            match Manifest::decode(&e.data).filter(|m| m.id == *id) {
-                Some(m) => {
-                    found = Some(m);
-                    true
-                }
-                None => false,
-            }
-        };
-        if peek {
-            self.segments.peek(id, &mut accept)?;
-        } else {
-            self.segments.get(id, &mut accept)?;
-        }
-        found
-    }
-
-    /// Caches a manifest. A file of one chunk whose chunk is cached is kept whole instead.
-    pub fn put_file(&self, m: &Manifest) -> io::Result<()> {
-        if let [(c, _)] = m.chunks.as_slice()
-            && let Some(raw) = self.chunk(c)
-            && file_id(&raw) == m.id
-        {
-            return self.put_whole(&m.id, &raw);
-        }
-        let data = m.encode();
-        let index = [m.id];
-        self.append(&[NewEntry {
-            key: Some(m.id),
-            ..raw_entry(MANIFEST, &data, &index)
-        }])
-    }
-
-    /// A tree's sizes record (docs/scm.md, "Tree sizes"), if cached and well formed: with
-    /// its tree, or alone. The SCM derives it, so it cannot be checked against the tree's ID;
-    /// where it is used, its entry count is checked against the tree's (`Shared::tree_sizes`).
-    pub fn tree_sizes(&self, tree: &Id) -> Option<TreeSizes> {
-        let mut found = None;
-        self.segments.get(tree, &mut |e| {
-            let record = match e.kind {
-                k if k == Kind::Tree as u8 && !e.trailer.is_empty() => {
-                    if !self
-                        .decode(e)
-                        .is_some_and(|b| canonical_id(Kind::Tree, &b) == Some(*tree))
-                    {
-                        return false;
-                    }
-                    &e.trailer
-                }
-                SIZES if e.key == Some(*tree) => &e.data,
-                _ => return false,
-            };
-            match ok_encoding::decode_tree_sizes(record) {
-                Ok(s) => {
-                    found = Some(s);
-                    true
-                }
-                Err(_) => false,
-            }
-        })?;
-        found
-    }
-
-    /// Caches a tree's sizes record, alone, after checking it decodes.
-    pub fn put_tree_sizes(&self, tree: &Id, record: &[u8]) -> io::Result<()> {
-        sizes_record(tree, record)?;
-        let index = [*tree];
-        self.append(&[NewEntry {
-            key: Some(*tree),
-            ..raw_entry(SIZES, record, &index)
-        }])
-    }
-
-    /// Registers an outbox whose entries — and what they reference — must survive retirement.
-    pub fn register_outbox(&self, outbox: &Path) -> io::Result<()> {
-        let dir = self.dir.join("outboxes");
-        fs::create_dir_all(&dir)?;
-        let path = outbox.to_string_lossy().into_owned();
-        let name = &blake3::hash(path.as_bytes()).to_hex()[..16];
-        let file = dir.join(name);
-        if fs::read_to_string(&file).is_ok_and(|p| p == path) {
-            return Ok(());
-        }
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        tmp.write_all(path.as_bytes())?;
-        tmp.persist(file).map(|_| ()).map_err(|e| e.error)
-    }
-
     /// The IDs the registered outboxes hold or reference. An outbox that no longer exists is
     /// forgotten.
     fn pinned(&self) -> HashSet<Id> {
@@ -726,57 +1103,60 @@ impl Cache {
         out
     }
 
-    /// Operations whose whole ancestry the cache received (`op_frontier`, newest first): a fetch
-    /// of missing operations names them as held, so the server sends only what lies beyond them.
-    /// Eviction may since have taken some of their ancestors; a read that then misses one reads
-    /// it directly.
-    pub fn op_frontier(&self) -> Vec<Id> {
-        self.ids("op_frontier")
-    }
-
-    /// Adds operations whose whole ancestry is now cached to the front of the frontier, keeping
-    /// the newest FRONTIER_MAX. Concurrent writers each replace the file whole; one's additions
-    /// may be lost, which costs only a larger fetch later.
-    pub fn add_op_frontier(&self, ops: &[Id]) -> io::Result<()> {
-        self.add_ids("op_frontier", ops, FRONTIER_MAX)
-    }
-
-    /// Checkout layers whose records the cache took in (`checkout_layers`, newest first): a
-    /// checkout read names them as held, so the SCM sends only the layers beyond them (docs/scm.md,
-    /// "Checkouts"). Eviction may since have taken some of their records; a read that then misses
-    /// one reads it directly.
-    pub fn checkout_layers(&self) -> Vec<Id> {
-        self.ids("checkout_layers")
-    }
-
-    /// Adds checkout layers whose records are now cached, keeping the newest LAYERS_MAX, as
-    /// `add_op_frontier` keeps operations.
-    pub fn add_checkout_layers(&self, layers: &[Id]) -> io::Result<()> {
-        self.add_ids("checkout_layers", layers, LAYERS_MAX)
-    }
-
-    fn ids(&self, name: &str) -> Vec<Id> {
-        let Ok(b) = fs::read(self.dir.join(name)) else {
-            return Vec::new();
-        };
-        b.as_chunks::<32>().0.to_vec()
-    }
-
-    fn add_ids(&self, name: &str, ids: &[Id], max: usize) -> io::Result<()> {
-        let mut out: Vec<Id> = Vec::with_capacity(max);
-        for id in ids.iter().chain(self.ids(name).iter()) {
-            if out.len() == max {
-                break;
-            }
-            if !out.contains(id) {
-                out.push(*id);
-            }
+    fn put_all_sync(&self, p: &Puts) -> io::Result<()> {
+        if p.is_empty() {
+            return Ok(());
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        tmp.write_all(&out.concat())?;
-        tmp.persist(self.dir.join(name))
-            .map(|_| ())
-            .map_err(|e| e.error)
+        let mut index: Vec<Vec<Id>> = Vec::new();
+        for (k, _) in &p.objects {
+            index.push(vec![k.id]);
+        }
+        for (id, _, _) in &p.trees {
+            index.push(vec![*id]);
+        }
+        for (file, chunk, ..) in &p.wholes {
+            index.push(vec![*file, *chunk]);
+        }
+        for (id, ..) in &p.chunks {
+            index.push(vec![*id]);
+        }
+        for m in &p.manifests {
+            index.push(vec![m.id]);
+        }
+        for (tree, _) in &p.sizes {
+            index.push(vec![*tree]);
+        }
+        let manifests: Vec<Vec<u8>> = p.manifests.iter().map(Manifest::encode).collect();
+        let mut ix = index.iter();
+        let mut entries = Vec::with_capacity(index.len());
+        for (k, canonical) in &p.objects {
+            entries.push(raw_entry(k.kind as u8, canonical, ix.next().unwrap()));
+        }
+        for (_, canonical, sizes) in &p.trees {
+            entries.push(NewEntry {
+                trailer: sizes,
+                ..raw_entry(Kind::Tree as u8, canonical, ix.next().unwrap())
+            });
+        }
+        for (_, _, stored, raw_len) in &p.wholes {
+            entries.push(stored_entry(WHOLE, stored, *raw_len, ix.next().unwrap()));
+        }
+        for (_, stored, raw_len) in &p.chunks {
+            entries.push(stored_entry(CHUNK, stored, *raw_len, ix.next().unwrap()));
+        }
+        for (m, data) in p.manifests.iter().zip(&manifests) {
+            entries.push(NewEntry {
+                key: Some(m.id),
+                ..raw_entry(MANIFEST, data, ix.next().unwrap())
+            });
+        }
+        for (tree, record) in &p.sizes {
+            entries.push(NewEntry {
+                key: Some(*tree),
+                ..raw_entry(SIZES, record, ix.next().unwrap())
+            });
+        }
+        self.append(&entries)
     }
 }
 
@@ -863,82 +1243,76 @@ impl Puts {
             self.sizes.push((tree, record));
         }
     }
+
+    fn extend(&mut self, other: Puts) {
+        self.objects.extend(other.objects);
+        self.trees.extend(other.trees);
+        self.wholes.extend(other.wholes);
+        self.chunks.extend(other.chunks);
+        self.manifests.extend(other.manifests);
+        self.sizes.extend(other.sizes);
+    }
 }
 
 impl Cache {
-    /// Caches everything in `p`, in one append.
+    /// Caches everything in `p`, synchronously, in one append.
     pub fn put_all(&self, p: &Puts) -> io::Result<()> {
+        self.inner.put_all_sync(p)
+    }
+
+    /// Makes everything in `p` immediately readable in memory and persists it to segments on the
+    /// cache's background writer thread, applying async backpressure past `MAX_PENDING_KIB`
+    /// without blocking Tokio worker threads.
+    pub async fn put_all_async(&self, p: Puts) -> io::Result<()> {
         if p.is_empty() {
             return Ok(());
         }
-        let mut index: Vec<Vec<Id>> = Vec::new();
-        for (k, _) in &p.objects {
-            index.push(vec![k.id]);
+        let kib = p.bytes().div_ceil(1024).clamp(1, MAX_PENDING_KIB) as u32;
+        let permit = self
+            .budget
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .map_err(|_| io::Error::other("cache writer closed"))?;
+        let seq = self.inner.pending.lock().unwrap().insert(&p);
+        let sent = self.tx.lock().unwrap().as_ref().is_some_and(|tx| {
+            tx.send(WriteJob::Put {
+                seq,
+                puts: p,
+                _permit: permit,
+            })
+            .is_ok()
+        });
+        if !sent {
+            return Err(io::Error::other("cache writer stopped"));
         }
-        for (id, _, _) in &p.trees {
-            index.push(vec![*id]);
-        }
-        for (file, chunk, ..) in &p.wholes {
-            index.push(vec![*file, *chunk]);
-        }
-        for (id, ..) in &p.chunks {
-            index.push(vec![*id]);
-        }
-        for m in &p.manifests {
-            index.push(vec![m.id]);
-        }
-        for (tree, _) in &p.sizes {
-            index.push(vec![*tree]);
-        }
-        let manifests: Vec<Vec<u8>> = p.manifests.iter().map(Manifest::encode).collect();
-        let mut ix = index.iter();
-        let mut entries = Vec::with_capacity(index.len());
-        for (k, canonical) in &p.objects {
-            entries.push(raw_entry(k.kind as u8, canonical, ix.next().unwrap()));
-        }
-        for (_, canonical, sizes) in &p.trees {
-            entries.push(NewEntry {
-                trailer: sizes,
-                ..raw_entry(Kind::Tree as u8, canonical, ix.next().unwrap())
-            });
-        }
-        for (_, _, stored, raw_len) in &p.wholes {
-            entries.push(stored_entry(WHOLE, stored, *raw_len, ix.next().unwrap()));
-        }
-        for (_, stored, raw_len) in &p.chunks {
-            entries.push(stored_entry(CHUNK, stored, *raw_len, ix.next().unwrap()));
-        }
-        for (m, data) in p.manifests.iter().zip(&manifests) {
-            entries.push(NewEntry {
-                key: Some(m.id),
-                ..raw_entry(MANIFEST, data, ix.next().unwrap())
-            });
-        }
-        for (tree, record) in &p.sizes {
-            entries.push(NewEntry {
-                key: Some(*tree),
-                ..raw_entry(SIZES, record, ix.next().unwrap())
-            });
-        }
-        self.append(&entries)
+        Ok(())
     }
 
     /// Whether a file's size is known here without asking ok: it is cached whole, or its
     /// manifest is (not read, nor checked).
     pub fn knows_size(&self, id: &Id) -> bool {
-        self.decoded.lock().unwrap().contains(&(WHOLE, *id))
-            || self
-                .segments
-                .get(id, &mut |e| {
-                    e.kind == WHOLE || (e.kind == MANIFEST && e.key == Some(*id))
-                })
-                .is_some()
+        if self.inner.decoded.lock().unwrap().contains(&(WHOLE, *id)) {
+            return true;
+        }
+        {
+            let pending = self.inner.pending.lock().unwrap();
+            if pending.wholes.contains_key(id) || pending.manifests.contains_key(id) {
+                return true;
+            }
+        }
+        self.inner
+            .segments
+            .get(id, &mut |e| {
+                e.kind == WHOLE || (e.kind == MANIFEST && e.key == Some(*id))
+            })
+            .is_some()
     }
 }
 
 /// What retirement needs from the cache: the outboxes' pins, and each entry's IDs.
 struct Policy<'a> {
-    cache: &'a Cache,
+    cache: &'a CacheInner,
 }
 
 impl Retire for Policy<'_> {

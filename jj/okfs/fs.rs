@@ -34,6 +34,7 @@ use ok_secret::Digest;
 use ok_secret::SecretBuf;
 use okfs_fuse as fuse;
 
+use crate::model::BoundedCache;
 use crate::model::Error;
 use crate::model::Ino;
 use crate::model::Kind;
@@ -132,6 +133,9 @@ const SIBLING_WINDOW: Duration = Duration::from_secs(2);
 /// The largest file a directory prefetch reads (larger ones are read by range, as used).
 const PREFETCH_MAX: u64 = 1 << 20;
 
+/// Maximum directories tracked for sibling-open prefetch heuristics per mount.
+const MAX_SIBLINGS: usize = 4_096;
+
 /// How long the kernel may keep entries and attributes: they change only when the daemon says so.
 const TTL: Duration = Duration::from_secs(3600);
 
@@ -184,7 +188,7 @@ pub struct Mount {
     /// Unmounted: every operation is refused and the model is left alone.
     closed: AtomicBool,
     /// First opens of ok's files, by directory.
-    siblings: Mutex<HashMap<Ino, Siblings>>,
+    siblings: Mutex<BoundedCache<Ino, Siblings>>,
     pub stats: Stats,
     /// Called after every change to the file system: the checkpointer's and subscribers' cue.
     on_change: Box<dyn Fn() + Send + Sync>,
@@ -224,7 +228,7 @@ impl Mount {
             staging,
             read_only: AtomicBool::new(false),
             closed: AtomicBool::new(false),
-            siblings: Mutex::new(HashMap::new()),
+            siblings: Mutex::new(BoundedCache::new(MAX_SIBLINGS)),
             stats: Stats::default(),
             on_change,
             secrets: None,
@@ -305,12 +309,7 @@ impl Mount {
             Need::Trees(ids) => {
                 let trees = self.fetch.trees(ids)?;
                 let loaded: Vec<_> = ids.iter().cloned().zip(trees).collect();
-                {
-                    let mut m = self.model();
-                    for (id, t) in &loaded {
-                        m.cache.trees.insert(id.clone(), t.clone());
-                    }
-                }
+                self.model().cache.trees.extend_pinning(loaded.clone());
                 self.learn_sizes(loaded);
             }
             Need::Size(id) => {
@@ -354,7 +353,13 @@ impl Mount {
         {
             let now = std::time::Instant::now();
             let mut s = self.siblings.lock().unwrap();
-            let e = s.entry(dir).or_insert((now, 0, None));
+            let e = match s.get_mut(&dir) {
+                Some(e) => e,
+                None => {
+                    s.insert(dir, (now, 0, None));
+                    s.get_mut(&dir).unwrap()
+                }
+            };
             if e.2.is_some_and(|at| at == seq) {
                 return;
             }

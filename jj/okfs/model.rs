@@ -20,18 +20,25 @@
 //! path (`Base`), a fixed tree (`Tree`, a moved directory), or nothing (`Empty`, made by mkdir).
 //! An overlay directory's parent is an overlay directory.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::File;
+use std::hash::Hash;
 use std::io;
+use std::ops::Index;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -172,15 +179,175 @@ impl From<io::Error> for Error {
 
 pub type R<T> = Result<T, Error>;
 
+/// Bounds per-mount in-memory metadata so full-tree walks cannot grow RSS without limit.
+pub const MAX_CACHED_TREES: usize = 16_384;
+pub const MAX_CACHED_LISTINGS: usize = 16_384;
+pub const MAX_CACHED_SIZES: usize = 262_144;
+pub const MAX_CACHED_SYMLINKS: usize = 16_384;
+pub const MAX_CACHED_BASE_DIRS: usize = 32_768;
+
+/// A bounded map with CLOCK eviction. Reads mark entries visited through an atomic flag so
+/// `&self` lookups update recency without taking a mutable reference.
+pub struct BoundedCache<K, V> {
+    map: HashMap<K, (V, AtomicBool)>,
+    ring: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K, V> BoundedCache<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    pub fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            ring: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn set_cap(&mut self, cap: usize) {
+        self.cap = cap.max(1);
+        self.evict_to(self.cap, None);
+    }
+
+    pub fn get<Q>(&self, k: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (v, visited) = self.map.get(k)?;
+        visited.store(true, Ordering::Relaxed);
+        Some(v)
+    }
+
+    pub fn get_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (v, visited) = self.map.get_mut(k)?;
+        visited.store(true, Ordering::Relaxed);
+        Some(v)
+    }
+
+    pub fn contains_key<Q>(&self, k: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.contains_key(k)
+    }
+
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+        if let Some((slot, visited)) = self.map.get_mut(&k) {
+            visited.store(true, Ordering::Relaxed);
+            return Some(std::mem::replace(slot, v));
+        }
+        self.evict_to(self.cap.saturating_sub(1), None);
+        self.map.insert(k.clone(), (v, AtomicBool::new(true)));
+        self.ring.push_back(k);
+        None
+    }
+
+    /// Inserts every item in `batch`, avoiding eviction of any key belonging to `batch` so a
+    /// single multi-tree fetch cannot evict its own entries before a retry completes.
+    pub fn extend_pinning(&mut self, batch: Vec<(K, V)>) {
+        let pinned: HashSet<K> = batch.iter().map(|(k, _)| k.clone()).collect();
+        let target = self.cap.saturating_sub(pinned.len());
+        self.evict_to(target, Some(&pinned));
+        for (k, v) in batch {
+            if let Some((slot, visited)) = self.map.get_mut(&k) {
+                visited.store(true, Ordering::Relaxed);
+                *slot = v;
+            } else {
+                self.map.insert(k.clone(), (v, AtomicBool::new(true)));
+                self.ring.push_back(k);
+            }
+        }
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        self.map.retain(|k, (v, _)| f(k, v));
+        let map = &self.map;
+        self.ring.retain(|k| map.contains_key(k));
+    }
+
+    fn evict_to(&mut self, limit: usize, pinned: Option<&HashSet<K>>) {
+        let mut scanned = 0usize;
+        let max_scans = self.ring.len().saturating_mul(2).saturating_add(1);
+        while self.map.len() > limit && scanned < max_scans {
+            let Some(k) = self.ring.pop_front() else {
+                break;
+            };
+            scanned += 1;
+            let Some((_, visited)) = self.map.get(&k) else {
+                continue;
+            };
+            if pinned.is_some_and(|p| p.contains(&k)) {
+                self.ring.push_back(k);
+                continue;
+            }
+            if visited.swap(false, Ordering::Relaxed) {
+                self.ring.push_back(k);
+            } else {
+                self.map.remove(&k);
+            }
+        }
+    }
+}
+
+impl<K, V> Extend<(K, V)> for BoundedCache<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, iter: T) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+impl<K, Q, V> Index<&Q> for BoundedCache<K, V>
+where
+    K: Eq + Hash + Clone + Borrow<Q>,
+    Q: Eq + Hash + ?Sized,
+{
+    type Output = V;
+
+    fn index(&self, key: &Q) -> &Self::Output {
+        self.get(key).expect("key not in cache")
+    }
+}
+
 /// What the model reads from ok, cached by the caller.
-#[derive(Default)]
 pub struct Cache {
-    pub trees: HashMap<TreeId, Arc<BackendTree>>,
-    pub sizes: HashMap<FileId, u64>,
-    pub symlinks: HashMap<SymlinkId, Vec<u8>>,
+    pub trees: BoundedCache<TreeId, Arc<BackendTree>>,
+    pub sizes: BoundedCache<FileId, u64>,
+    pub symlinks: BoundedCache<SymlinkId, Vec<u8>>,
     /// Files whose whole contents were fetched to materialize them.
     pub contents: HashMap<FileId, PathBuf>,
-    listings: HashMap<Terms, Arc<BTreeMap<String, Value>>>,
+    listings: BoundedCache<Terms, Arc<BTreeMap<String, Value>>>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            trees: BoundedCache::new(MAX_CACHED_TREES),
+            sizes: BoundedCache::new(MAX_CACHED_SIZES),
+            symlinks: BoundedCache::new(MAX_CACHED_SYMLINKS),
+            contents: HashMap::new(),
+            listings: BoundedCache::new(MAX_CACHED_LISTINGS),
+        }
+    }
 }
 
 impl Cache {
@@ -188,6 +355,14 @@ impl Cache {
         self.trees
             .get(id)
             .ok_or_else(|| Error::Need(Need::Tree(id.clone())))
+    }
+
+    pub fn listings_len(&self) -> usize {
+        self.listings.len()
+    }
+
+    pub fn set_listings_cap(&mut self, cap: usize) {
+        self.listings.set_cap(cap);
     }
 }
 
@@ -319,7 +494,7 @@ pub struct Model {
     epoch: u64,
     pub cache: Cache,
     /// A root tree's directory at a path, by (root, path).
-    base_dirs: HashMap<(Terms, RepoPathBuf), Option<Terms>>,
+    base_dirs: BoundedCache<(Terms, RepoPathBuf), Option<Terms>>,
     overlay_dir: PathBuf,
     files: HashMap<Ino, File>,
     log: Box<dyn Log>,
@@ -383,7 +558,7 @@ impl Model {
             sparse: vec![RepoPathBuf::root()],
             epoch: 1,
             cache: Cache::default(),
-            base_dirs: HashMap::new(),
+            base_dirs: BoundedCache::new(MAX_CACHED_BASE_DIRS),
             overlay_dir,
             files: HashMap::new(),
             log,
@@ -1059,12 +1234,72 @@ impl Model {
         self.inodes.get(&ino).map(|i| i.parent).filter(|p| *p != 0)
     }
 
+    pub fn inode_count(&self) -> usize {
+        self.inodes.len()
+    }
+
+    pub fn base_dirs_len(&self) -> usize {
+        self.base_dirs.len()
+    }
+
+    pub fn set_base_dirs_cap(&mut self, cap: usize) {
+        self.base_dirs.set_cap(cap);
+    }
+
     pub fn forget(&mut self, ino: Ino, n: u64) {
         if let Some(i) = self.inodes.get_mut(&ino) {
             i.nlookup = i.nlookup.saturating_sub(n);
         }
         self.maybe_drop(ino);
+        self.reclaim_derived(ino);
         let _ = self.flush();
+    }
+
+    /// Reclaims a clean derived inode once the kernel has dropped its references (`nlookup == 0`)
+    /// and no handles or loaded children depend on it, climbing up to reclaim empty clean derived
+    /// ancestor directories as well.
+    fn reclaim_derived(&mut self, mut ino: Ino) {
+        loop {
+            let Some(i) = self.inodes.get(&ino) else {
+                return;
+            };
+            if ino == ROOT
+                || ino == JJ
+                || i.parent == 0
+                || !matches!(i.content, Content::Derived)
+                || !i.extra.is_empty()
+                || !i.meta.xattrs.is_empty()
+                || i.checkout_conflict
+                || i.redirect
+                || i.nlookup > 0
+                || i.open > 0
+                || i.dir
+                    .as_ref()
+                    .is_some_and(|d| d.overlay.is_some() || !d.children.is_empty())
+            {
+                return;
+            }
+            let (parent, name) = (i.parent, i.name.clone());
+            let in_overlay_slot = self
+                .inodes
+                .get(&parent)
+                .and_then(|p| p.dir.as_ref())
+                .and_then(|d| d.overlay.as_ref())
+                .is_some_and(|ov| ov.slots.get(&name) == Some(&Slot::Node(ino)));
+            if in_overlay_slot {
+                return;
+            }
+            if let Some(d) = self.inodes.get_mut(&parent).and_then(|p| p.dir.as_mut())
+                && d.children.get(&name) == Some(&ino)
+            {
+                d.children.remove(&name);
+            }
+            self.inodes.remove(&ino);
+            self.files.remove(&ino);
+            self.dirty.remove(&ino);
+            self.dropped.insert(ino);
+            ino = parent;
+        }
     }
 
     /// Inodes no name reaches, kept for a reference the kernel holds: what NFS, which never says
