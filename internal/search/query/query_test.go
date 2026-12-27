@@ -183,3 +183,73 @@ func TestLineRegexpMultilineAndCandidateVerifier(t *testing.T) {
 		t.Fatal("expected verifier to decline PCRE2 regex")
 	}
 }
+
+func TestAlternationBufferBranches(t *testing.T) {
+	lit, err := CompileMatcher(&searchpb.Query{Pattern: `ProvisionHost`})
+	if err != nil {
+		t.Fatalf("CompileMatcher literal: %v", err)
+	}
+	if len(lit.litBranches) != 1 || len(lit.bufBranches) != 0 {
+		t.Fatalf("literal branches = (%d, %d), want (1, 0)", len(lit.litBranches), len(lit.bufBranches))
+	}
+
+	alt, err := CompileMatcher(&searchpb.Query{Pattern: `ProvisionHost|firewall\.host\.acme\.net`})
+	if err != nil {
+		t.Fatalf("CompileMatcher alt: %v", err)
+	}
+	if len(alt.litBranches) != 2 || len(alt.bufBranches) != 0 {
+		t.Fatalf("alt branches = (%d, %d), want (2, 0)", len(alt.litBranches), len(alt.bufBranches))
+	}
+	if alt.MatchesBuffer([]byte("provision host firewall host acme net\n")) {
+		t.Fatal("alt should reject non-matching buffer")
+	}
+	if !alt.MatchesBuffer([]byte("call ProvisionHost()\n")) {
+		t.Fatal("alt missed first branch")
+	}
+	if !alt.MatchesBuffer([]byte("host = firewall.host.acme.net\n")) {
+		t.Fatal("alt missed second branch")
+	}
+	lines, cnt, _ := alt.MatchBytes([]byte("line1\nProvisionHost\nline3\nfirewall.host.acme.net\n"), 0, 10, false)
+	if cnt != 2 || len(lines) != 2 || lines[0].GetLineNumber() != 2 || lines[1].GetLineNumber() != 4 {
+		t.Fatalf("alt MatchBytes = (%v, %d), want lines 2 and 4", lines, cnt)
+	}
+
+	mixed, err := CompileMatcher(&searchpb.Query{Pattern: `ProvisionHost|firewall\.host\.[a-z]+`})
+	if err != nil {
+		t.Fatalf("CompileMatcher mixed: %v", err)
+	}
+	if len(mixed.litBranches) != 1 || len(mixed.bufBranches) != 1 {
+		t.Fatalf("mixed branches = (%d, %d), want (1, 1)", len(mixed.litBranches), len(mixed.bufBranches))
+	}
+	if !mixed.MatchesBuffer([]byte("firewall.host.example\n")) || !mixed.MatchesBuffer([]byte("ProvisionHost\n")) {
+		t.Fatal("mixed missed valid branch")
+	}
+	if mixed.MatchesBuffer([]byte("firewall.host.123\n")) {
+		t.Fatal("mixed matched non-alpha suffix")
+	}
+
+	ci, err := CompileMatcher(&searchpb.Query{
+		Pattern:         `ProvisionHost|firewall\.host\.acme\.net`,
+		CaseInsensitive: true,
+	})
+	if err != nil {
+		t.Fatalf("CompileMatcher case-insensitive: %v", err)
+	}
+	if len(ci.bufBranches) != 2 {
+		t.Fatalf("case-insensitive branches = (%d, %d), want 2 bufBranches", len(ci.litBranches), len(ci.bufBranches))
+	}
+	if !ci.MatchesBuffer([]byte("provisionhost\n")) || !ci.MatchesBuffer([]byte("FIREWALL.HOST.ACME.NET\n")) {
+		t.Fatal("case-insensitive alt missed match")
+	}
+	if ci.MatchesBuffer([]byte("other text\n")) {
+		t.Fatal("case-insensitive alt matched unrelated text")
+	}
+
+	capAlt, err := CompileMatcher(&searchpb.Query{Pattern: `(ProvisionHost|firewall\.host\.acme\.net)`})
+	if err != nil {
+		t.Fatalf("CompileMatcher captured alt: %v", err)
+	}
+	if len(capAlt.litBranches) != 2 || len(capAlt.bufBranches) != 0 {
+		t.Fatalf("captured alt branches = (%d, %d), want (2, 0)", len(capAlt.litBranches), len(capAlt.bufBranches))
+	}
+}

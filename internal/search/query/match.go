@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 
 	searchpb "github.com/Cidan/ok/proto/ok/search/v1"
@@ -13,8 +14,10 @@ import (
 
 // Matcher verifies candidate file contents line by line against a compiled query.
 type Matcher struct {
-	re    *regexp.Regexp
-	bufRe *regexp.Regexp
+	re          *regexp.Regexp
+	bufRe       *regexp.Regexp
+	litBranches [][]byte
+	bufBranches []*regexp.Regexp
 }
 
 // CompileMatcher compiles a searchpb.Query into a line Matcher.
@@ -56,7 +59,46 @@ func CompileMatcher(q *searchpb.Query) (*Matcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid multiline pattern: %w", err)
 	}
-	return &Matcher{re: re, bufRe: bufRe}, nil
+	lits, branches := buildBufferBranches(pat, bufRe)
+	return &Matcher{
+		re:          re,
+		bufRe:       bufRe,
+		litBranches: lits,
+		bufBranches: branches,
+	}, nil
+}
+
+// buildBufferBranches extracts exact literal bytes and per-branch regexps for top-level
+// alternations so whole-buffer filtering uses AVX2 bytes.Contains / literal-prefix scans instead
+// of falling back to Go regexp's byte-at-a-time NFA on alternations like "A|B".
+func buildBufferBranches(pat string, bufRe *regexp.Regexp) ([][]byte, []*regexp.Regexp) {
+	if prefix, complete := bufRe.LiteralPrefix(); complete && prefix != "" {
+		return [][]byte{[]byte(prefix)}, nil
+	}
+	parsed, err := syntax.Parse(`(?m)`+pat, syntax.Perl)
+	if err != nil {
+		return nil, nil
+	}
+	for parsed.Op == syntax.OpCapture && len(parsed.Sub) == 1 {
+		parsed = parsed.Sub[0]
+	}
+	if parsed.Op != syntax.OpAlternate || len(parsed.Sub) < 2 || len(parsed.Sub) > 16 {
+		return nil, nil
+	}
+	var lits [][]byte
+	var branches []*regexp.Regexp
+	for _, sub := range parsed.Sub {
+		bre, err := regexp.Compile(`(?m)` + sub.String())
+		if err != nil {
+			return nil, nil
+		}
+		if prefix, complete := bre.LiteralPrefix(); complete && prefix != "" {
+			lits = append(lits, []byte(prefix))
+		} else {
+			branches = append(branches, bre)
+		}
+	}
+	return lits, branches
 }
 
 // CompileCandidateVerifier compiles a zero-false-negative matcher used by SearchCandidates to drop
@@ -93,6 +135,19 @@ func (m *Matcher) MatchesBuffer(data []byte) bool {
 	if len(data) == 0 {
 		return false
 	}
+	if len(m.litBranches) > 0 || len(m.bufBranches) > 0 {
+		for _, lit := range m.litBranches {
+			if bytes.Contains(data, lit) {
+				return true
+			}
+		}
+		for _, br := range m.bufBranches {
+			if br.Match(data) {
+				return true
+			}
+		}
+		return false
+	}
 	return m.bufRe.Match(data)
 }
 
@@ -111,7 +166,7 @@ func (m *Matcher) MatchBytes(data []byte, contextLines, maxMatches int, filesOnl
 	}
 
 	// Fast whole-buffer multiline check before splitting lines.
-	if !m.bufRe.Match(data) {
+	if !m.MatchesBuffer(data) {
 		return nil, 0, false
 	}
 	if filesOnly {

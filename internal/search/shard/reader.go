@@ -16,7 +16,10 @@ import (
 
 var shardDecoder, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
 
-const frameCacheEntries = 32
+const (
+	frameCacheEntries   = 32
+	maxCachedFrameBytes = 2 << 20
+)
 
 type cachedFrame struct {
 	idx  uint32
@@ -441,13 +444,24 @@ func (r *Reader) readFrame(idx uint32) ([]byte, error) {
 		return nil, fmt.Errorf("%w: frame %d raw length %d != %d", errInvalidShard, idx, len(raw), rawLen)
 	}
 
-	r.frameMu.Lock()
-	if len(r.frameCache) >= frameCacheEntries {
-		copy(r.frameCache, r.frameCache[1:])
-		r.frameCache[len(r.frameCache)-1] = cachedFrame{idx: idx, data: raw}
-	} else {
-		r.frameCache = append(r.frameCache, cachedFrame{idx: idx, data: raw})
+	if len(raw) <= maxCachedFrameBytes {
+		r.frameMu.Lock()
+		exists := false
+		for i := len(r.frameCache) - 1; i >= 0; i-- {
+			if r.frameCache[i].idx == idx {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			if len(r.frameCache) >= frameCacheEntries {
+				copy(r.frameCache, r.frameCache[1:])
+				r.frameCache[len(r.frameCache)-1] = cachedFrame{idx: idx, data: raw}
+			} else {
+				r.frameCache = append(r.frameCache, cachedFrame{idx: idx, data: raw})
+			}
+		}
+		r.frameMu.Unlock()
 	}
-	r.frameMu.Unlock()
 	return raw, nil
 }

@@ -269,3 +269,63 @@ func TestV2Latin1AndOversizedBinaryClassification(t *testing.T) {
 		t.Fatalf("OversizedDocs() = %v, want [%d]", got, hugeID)
 	}
 }
+
+func TestReadFrameCacheSkipsLargeFrames(t *testing.T) {
+	small := []byte("small file content\n")
+	large := bytes.Repeat([]byte("abcd1234\n"), (maxCachedFrameBytes/9)+1024)
+	if len(large) <= maxCachedFrameBytes {
+		t.Fatalf("large fixture len %d <= maxCachedFrameBytes %d", len(large), maxCachedFrameBytes)
+	}
+
+	b := NewBuilder()
+	b.Add(InputDoc{
+		Path:     "small.txt",
+		FileID:   encoding.Hash(small),
+		ByteSize: uint64(len(small)),
+		Content:  small,
+	})
+	b.Add(InputDoc{
+		Path:     "large.txt",
+		FileID:   encoding.Hash(large),
+		ByteSize: uint64(len(large)),
+		Content:  large,
+	})
+
+	var buf bytes.Buffer
+	if _, _, _, err := b.Build(&buf); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	r, err := OpenBytes(buf.Bytes())
+	if err != nil {
+		t.Fatalf("OpenBytes: %v", err)
+	}
+
+	smallID, ok := r.LookupPath("small.txt")
+	if !ok {
+		t.Fatal("missing small.txt")
+	}
+	largeID, ok := r.LookupPath("large.txt")
+	if !ok {
+		t.Fatal("missing large.txt")
+	}
+
+	gotSmall, err := r.ReadContent(smallID)
+	if err != nil || !bytes.Equal(gotSmall, small) {
+		t.Fatalf("ReadContent(small): err=%v len=%d", err, len(gotSmall))
+	}
+	gotLarge, err := r.ReadContent(largeID)
+	if err != nil || !bytes.Equal(gotLarge, large) {
+		t.Fatalf("ReadContent(large): err=%v len=%d", err, len(gotLarge))
+	}
+
+	r.frameMu.Lock()
+	cached := len(r.frameCache)
+	var cachedIdx uint32
+	if cached > 0 {
+		cachedIdx = r.frameCache[0].idx
+	}
+	r.frameMu.Unlock()
+	if cached != 1 || cachedIdx != r.Doc(smallID).FrameIdx {
+		t.Fatalf("frameCache len=%d idx=%d, want 1 entry for small frame %d", cached, cachedIdx, r.Doc(smallID).FrameIdx)
+	}
+}
