@@ -279,7 +279,24 @@ func (e *Engine) SearchCandidates(ctx context.Context, req *searchpb.SearchCandi
 	prefixes := req.GetPathPrefixes()
 	includeBinary := req.GetIncludeBinary()
 
-	shardPaths := evalShardsParallel(readers, tombs, expr, prefixes, includeBinary)
+	const maxVerifyCandidates = 20_000
+	perShard := evalShardsDocsParallel(readers, tombs, expr, prefixes, includeBinary)
+	totalShardDocs := 0
+	for _, ids := range perShard {
+		totalShardDocs += len(ids)
+	}
+	var shardPaths []string
+	if verifier, ok := query.CompileCandidateVerifier(req.GetQuery()); ok && totalShardDocs > 0 && totalShardDocs <= maxVerifyCandidates {
+		shardPaths = verifyCandidateShardsParallel(readers, perShard, verifier)
+	} else {
+		shardPaths = make([]string, 0, totalShardDocs)
+		for i, ids := range perShard {
+			r := readers[i]
+			for _, id := range ids {
+				shardPaths = append(shardPaths, r.Path(id))
+			}
+		}
+	}
 
 	seen := make(map[string]struct{}, len(shardPaths)+len(rec.added))
 	paths := make([]string, 0, len(shardPaths)+len(rec.added))
@@ -479,16 +496,15 @@ func (e *Engine) SearchMatches(ctx context.Context, req *searchpb.SearchMatchesR
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].path < all[j].path })
 
-	totalMatched := 0
-	truncated := false
-	for _, cand := range all {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if totalMatched >= maxMatches {
-			truncated = true
-			break
-		}
+	type matchResult struct {
+		path      string
+		fid       encoding.ID
+		lines     []*searchpb.LineMatch
+		cnt       int
+		fileTrunc bool
+		err       error
+	}
+	evalOne := func(cand candidate, remaining int) matchResult {
 		var data []byte
 		var fid encoding.ID
 		if cand.shard != nil {
@@ -496,50 +512,135 @@ func (e *Engine) SearchMatches(ctx context.Context, req *searchpb.SearchMatchesR
 			fid = meta.FileID
 			if meta.Flags&(shard.FlagOversized|shard.FlagBinary) != 0 {
 				if meta.Flags&shard.FlagBinary != 0 && !includeBinary {
-					continue
+					return matchResult{}
 				}
 				// Oversized/binary file content lives in ok scm, not in shard frames.
 				if meta.ByteSize <= 64<<20 {
-					fetched, err := e.scm.ReadFiles(ctx, req.GetRepositoryId(), []encoding.ID{fid})
-					if err != nil {
-						continue
+					if cached, ok := e.cache.GetDeltaFile(fid); ok {
+						data = cached
+					} else {
+						fetched, err := e.scm.ReadFiles(ctx, req.GetRepositoryId(), []encoding.ID{fid})
+						if err != nil {
+							return matchResult{}
+						}
+						data = fetched[fid]
+						e.cache.PutDeltaFile(fid, data)
 					}
-					data = fetched[fid]
 				}
 			} else {
 				var err error
 				data, err = cand.shard.reader.ReadContent(cand.shard.docID)
 				if err != nil {
-					return err
+					return matchResult{err: err}
 				}
 			}
 		} else {
 			fid = cand.delta.fileID
 			data = deltaContents[fid]
 			if !includeBinary && shard.LooksBinary(data) {
-				continue
+				return matchResult{}
 			}
 		}
-
-		remaining := maxMatches - totalMatched
 		lines, cnt, fileTrunc := matcher.MatchBytes(data, ctxLines, remaining, filesOnly)
 		if cnt == 0 {
-			continue
+			return matchResult{}
 		}
-		totalMatched += cnt
-		if fileTrunc {
+		return matchResult{
+			path:      cand.path,
+			fid:       fid,
+			lines:     lines,
+			cnt:       cnt,
+			fileTrunc: fileTrunc,
+		}
+	}
+
+	const verifyChunkSize = 256
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	totalMatched := 0
+	truncated := false
+	for start := 0; start < len(all); start += verifyChunkSize {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if totalMatched >= maxMatches {
 			truncated = true
+			break
 		}
-		if err := send(&searchpb.SearchMatchesResponse{
-			Frame: &searchpb.SearchMatchesResponse_File{
-				File: &searchpb.FileMatch{
-					Path:   cand.path,
-					FileId: append([]byte(nil), fid[:]...),
-					Lines:  lines,
+		end := start + verifyChunkSize
+		if end > len(all) {
+			end = len(all)
+		}
+		chunk := all[start:end]
+		remaining := maxMatches - totalMatched
+		results := make([]matchResult, len(chunk))
+		w := workers
+		if w > len(chunk) {
+			w = len(chunk)
+		}
+		if w <= 1 {
+			for i, cand := range chunk {
+				results[i] = evalOne(cand, remaining)
+			}
+		} else {
+			ch := make(chan int, len(chunk))
+			for i := range chunk {
+				ch <- i
+			}
+			close(ch)
+			var wg sync.WaitGroup
+			for range w {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for idx := range ch {
+						if ctx.Err() != nil {
+							return
+						}
+						results[idx] = evalOne(chunk[idx], remaining)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		for _, res := range results {
+			if res.err != nil {
+				return res.err
+			}
+			if res.cnt == 0 {
+				continue
+			}
+			if totalMatched >= maxMatches {
+				truncated = true
+				break
+			}
+			lines := res.lines
+			cnt := res.cnt
+			fileTrunc := res.fileTrunc
+			if !filesOnly && totalMatched+cnt > maxMatches {
+				lines, cnt = trimLinesToMatchLimit(lines, maxMatches-totalMatched)
+				fileTrunc = true
+			}
+			totalMatched += cnt
+			if fileTrunc {
+				truncated = true
+			}
+			if err := send(&searchpb.SearchMatchesResponse{
+				Frame: &searchpb.SearchMatchesResponse_File{
+					File: &searchpb.FileMatch{
+						Path:   res.path,
+						FileId: append([]byte(nil), res.fid[:]...),
+						Lines:  lines,
+					},
 				},
-			},
-		}); err != nil {
-			return err
+			}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -649,18 +750,88 @@ func evalShardsDocsParallel(readers []*shard.Reader, tombs shard.Tombstones, exp
 	return out
 }
 
-func evalShardsParallel(readers []*shard.Reader, tombs shard.Tombstones, expr query.Expr, prefixes []string, includeBinary bool) []string {
-	perShard := evalShardsDocsParallel(readers, tombs, expr, prefixes, includeBinary)
-	total := 0
-	for _, ids := range perShard {
-		total += len(ids)
-	}
-	paths := make([]string, 0, total)
+func verifyCandidateShardsParallel(readers []*shard.Reader, perShard [][]uint32, verifier *query.Matcher) []string {
+	perOut := make([][]string, len(readers))
+	var nonEmpty []int
 	for i, ids := range perShard {
-		r := readers[i]
-		for _, id := range ids {
-			paths = append(paths, r.Path(id))
+		if len(ids) > 0 {
+			nonEmpty = append(nonEmpty, i)
 		}
 	}
-	return paths
+	if len(nonEmpty) == 0 {
+		return nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers > len(nonEmpty) {
+		workers = len(nonEmpty)
+	}
+	ch := make(chan int, len(nonEmpty))
+	for _, idx := range nonEmpty {
+		ch <- idx
+	}
+	close(ch)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range ch {
+				r := readers[idx]
+				ids := perShard[idx]
+				var kept []string
+				for _, id := range ids {
+					meta := r.Doc(id)
+					if meta.FrameLen == 0 {
+						if meta.Flags&(shard.FlagOversized|shard.FlagUnindexed|shard.FlagBinary) != 0 {
+							kept = append(kept, meta.Path)
+						}
+						continue
+					}
+					data, err := r.ReadContent(id)
+					if err != nil || verifier.MatchesBuffer(data) {
+						kept = append(kept, meta.Path)
+					}
+				}
+				perOut[idx] = kept
+			}
+		}()
+	}
+	wg.Wait()
+	total := 0
+	for _, s := range perOut {
+		total += len(s)
+	}
+	out := make([]string, 0, total)
+	for _, s := range perOut {
+		out = append(out, s...)
+	}
+	return out
+}
+
+func trimLinesToMatchLimit(lines []*searchpb.LineMatch, limit int) ([]*searchpb.LineMatch, int) {
+	if limit <= 0 {
+		return nil, 0
+	}
+	keptMatches := 0
+	lastMatchIdx := -1
+	for i, l := range lines {
+		if !l.GetIsContext() {
+			if keptMatches >= limit {
+				break
+			}
+			keptMatches++
+			lastMatchIdx = i
+		}
+	}
+	if lastMatchIdx < 0 {
+		return nil, 0
+	}
+	end := lastMatchIdx + 1
+	for end < len(lines) && lines[end].GetIsContext() {
+		end++
+	}
+	return lines[:end], keptMatches
 }

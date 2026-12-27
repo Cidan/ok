@@ -140,3 +140,46 @@ func TestMatchBytesContextAndGlobs(t *testing.T) {
 		t.Fatal("MatchGlobs exclude bootstrap/** failed")
 	}
 }
+
+func TestLineRegexpMultilineAndCandidateVerifier(t *testing.T) {
+	m, err := CompileMatcher(&searchpb.Query{
+		Pattern:    "target",
+		LineRegexp: true,
+	})
+	if err != nil {
+		t.Fatalf("CompileMatcher(LineRegexp): %v", err)
+	}
+	data := []byte("first line\ntarget\nlast line\n")
+	lines, cnt, _ := m.MatchBytes(data, 0, 10, false)
+	if cnt != 1 || len(lines) != 1 || lines[0].GetLineNumber() != 2 {
+		t.Fatalf("LineRegexp MatchBytes = (%v, %d), want 1 match at line 2", lines, cnt)
+	}
+
+	v, ok := CompileCandidateVerifier(&searchpb.Query{
+		Pattern:    "ProvisionHost",
+		WordRegexp: true,
+	})
+	if !ok || v == nil {
+		t.Fatal("expected candidate verifier for word-regexp pattern")
+	}
+	scattered := []byte("provision onhold inhost host\n")
+	if v.MatchesBuffer(scattered) {
+		t.Fatal("verifier should reject scattered-trigram false positive")
+	}
+	if !v.MatchesBuffer([]byte("func ProvisionHost() {}\n")) {
+		t.Fatal("verifier missed real match")
+	}
+
+	if _, ok := CompileCandidateVerifier(&searchpb.Query{
+		Pattern: "foo$",
+		Syntax:  searchpb.QuerySyntax_QUERY_SYNTAX_ERE,
+	}); ok {
+		t.Fatal("expected verifier to decline $ anchor regex")
+	}
+	if _, ok := CompileCandidateVerifier(&searchpb.Query{
+		Pattern: "foo(?=bar)",
+		Syntax:  searchpb.QuerySyntax_QUERY_SYNTAX_PCRE2,
+	}); ok {
+		t.Fatal("expected verifier to decline PCRE2 regex")
+	}
+}

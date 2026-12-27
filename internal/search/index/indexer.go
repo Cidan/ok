@@ -1035,10 +1035,24 @@ func (ix *Indexer) maybeCompact(ctx context.Context, repoID int64, gen *Generati
 	return ix.store.CommitGeneration(ctx, nextGen, newShards, toCompact)
 }
 
-// maybeUpgradeShards rewrites legacy shards (format version < shard.Version) in bounded batches
-// from their own stored content frames plus 8 KiB head probes for FlagOversized documents, so
-// Latin-1 text files are trigram-indexed and oversized binaries are reclassified without a full
-// repository re-bootstrap.
+func shardNeedsUpgrade(r *shard.Reader, dead *shard.DeadSet) bool {
+	if r.Version() < shard.Version {
+		return true
+	}
+	for _, docID := range r.OversizedDocs() {
+		if dead.IsDead(docID) {
+			continue
+		}
+		if r.Doc(docID).ByteSize <= shard.MaxIndexedFileBytes {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeUpgradeShards rewrites legacy shards (format version < shard.Version) or shards carrying
+// FlagOversized documents that now fit within MaxIndexedFileBytes in bounded batches without a
+// full repository re-bootstrap.
 func (ix *Indexer) maybeUpgradeShards(
 	ctx context.Context,
 	repoID int64,
@@ -1056,7 +1070,7 @@ func (ix *Indexer) maybeUpgradeShards(
 		if err != nil {
 			return err
 		}
-		if r.Version() < shard.Version {
+		if shardNeedsUpgrade(r, tombs[sid]) {
 			batch = append(batch, r)
 			if len(batch) >= v1UpgradeBatch {
 				hasMore = idx+1 < len(gen.ShardIDs)
@@ -1204,24 +1218,45 @@ func (ix *Indexer) upgradeOneShard(
 	level int16,
 ) (*ShardMeta, int, error) {
 	n := r.DocCount()
-	var oversizedIDs []encoding.ID
+	var indexableIDs []encoding.ID
+	seenIndexable := make(map[encoding.ID]struct{})
+	var probeIDs []encoding.ID
 	for docID := uint32(0); docID < n; docID++ {
 		if dead.IsDead(docID) {
 			continue
 		}
 		flags := r.Flags(docID)
 		if flags&shard.FlagOversized != 0 && flags&shard.FlagBinary == 0 && flags&shard.FlagSecretPointer == 0 {
-			oversizedIDs = append(oversizedIDs, r.Doc(docID).FileID)
+			meta := r.Doc(docID)
+			if meta.ByteSize <= shard.MaxIndexedFileBytes {
+				if _, dup := seenIndexable[meta.FileID]; !dup {
+					seenIndexable[meta.FileID] = struct{}{}
+					indexableIDs = append(indexableIDs, meta.FileID)
+				}
+			} else {
+				probeIDs = append(probeIDs, meta.FileID)
+			}
+		}
+	}
+
+	fetchedOversized := make(map[encoding.ID][]byte, len(indexableIDs))
+	for _, fid := range indexableIDs {
+		data, err := ix.readFilesWithRetry(ctx, repoID, []encoding.ID{fid})
+		if err != nil {
+			return nil, 0, fmt.Errorf("index: fetch oversized file %x for shard %x: %w", fid, r.ID(), err)
+		}
+		if raw, ok := data[fid]; ok {
+			fetchedOversized[fid] = raw
 		}
 	}
 
 	binaryOversized := make(map[encoding.ID]bool)
-	for start := 0; start < len(oversizedIDs); start += headProbeBatch {
+	for start := 0; start < len(probeIDs); start += headProbeBatch {
 		end := start + headProbeBatch
-		if end > len(oversizedIDs) {
-			end = len(oversizedIDs)
+		if end > len(probeIDs) {
+			end = len(probeIDs)
 		}
-		heads, err := ix.readFileHeadsWithRetry(ctx, repoID, oversizedIDs[start:end], headProbeBytes)
+		heads, err := ix.readFileHeadsWithRetry(ctx, repoID, probeIDs[start:end], headProbeBytes)
 		if err != nil {
 			return nil, 0, fmt.Errorf("index: probe oversized shard %x heads: %w", r.ID(), err)
 		}
@@ -1249,9 +1284,15 @@ func (ix *Indexer) upgradeOneShard(
 			copy(content, raw)
 		}
 		flags := meta.Flags
-		if flags&shard.FlagOversized != 0 && binaryOversized[meta.FileID] {
-			flags = (flags &^ shard.FlagOversized) | shard.FlagBinary
-			reclassified++
+		if flags&shard.FlagOversized != 0 {
+			if raw, ok := fetchedOversized[meta.FileID]; ok {
+				content = raw
+				flags &^= shard.FlagOversized | shard.FlagUnindexed
+				reclassified++
+			} else if binaryOversized[meta.FileID] {
+				flags = (flags &^ shard.FlagOversized) | shard.FlagBinary
+				reclassified++
+			}
 		}
 		b.Add(shard.InputDoc{
 			Path:     meta.Path,

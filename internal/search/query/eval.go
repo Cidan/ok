@@ -142,21 +142,58 @@ func evalExpr(r *shard.Reader, e Expr) []uint32 {
 		if len(e.Sub) == 0 {
 			return evalExpr(r, MatchAll())
 		}
-		// Evaluate atoms first and intersect smallest posting lists first for speed.
-		lists := make([][]uint32, 0, len(e.Sub))
+		// Check atom posting lengths in O(log N) before decoding any posting payload pages: an
+		// absent trigram short-circuits immediately, and intersecting rarest-first skips decoding
+		// high-frequency trigrams whenever the intersection empties early.
+		type atomCost struct {
+			tg   shard.Trigram
+			size uint32
+		}
+		var atoms []atomCost
+		var compound []Expr
 		for _, sub := range e.Sub {
+			if sub.Op == OpAtom {
+				sz := r.ContentPostingsLen(sub.Trigram)
+				if sz == 0 {
+					return nil
+				}
+				atoms = append(atoms, atomCost{tg: sub.Trigram, size: sz})
+			} else {
+				compound = append(compound, sub)
+			}
+		}
+		sort.Slice(atoms, func(i, j int) bool { return atoms[i].size < atoms[j].size })
+
+		var acc []uint32
+		haveAcc := false
+		for _, a := range atoms {
+			l := r.ContentPostings(a.tg)
+			if len(l) == 0 {
+				return nil
+			}
+			if !haveAcc {
+				acc = l
+				haveAcc = true
+			} else {
+				acc = intersectSorted(acc, l)
+				if len(acc) == 0 {
+					return nil
+				}
+			}
+		}
+		for _, sub := range compound {
 			l := evalExpr(r, sub)
 			if len(l) == 0 {
 				return nil
 			}
-			lists = append(lists, l)
-		}
-		sort.Slice(lists, func(i, j int) bool { return len(lists[i]) < len(lists[j]) })
-		acc := lists[0]
-		for _, next := range lists[1:] {
-			acc = intersectSorted(acc, next)
-			if len(acc) == 0 {
-				return nil
+			if !haveAcc {
+				acc = l
+				haveAcc = true
+			} else {
+				acc = intersectSorted(acc, l)
+				if len(acc) == 0 {
+					return nil
+				}
 			}
 		}
 		return acc

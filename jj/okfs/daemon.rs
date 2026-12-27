@@ -480,7 +480,7 @@ impl SecretStore for OkSecrets {
 }
 
 /// Timeout for `SearchCandidates` inside FUSE `opendir`: fail open quickly if search is unreachable.
-const SEARCH_CANDIDATES_TIMEOUT: Duration = Duration::from_secs(2);
+const SEARCH_CANDIDATES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for `SearchMatches` on the control socket.
 const SEARCH_MATCHES_TIMEOUT: Duration = Duration::from_secs(15);

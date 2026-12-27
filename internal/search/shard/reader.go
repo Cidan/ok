@@ -275,15 +275,21 @@ func (r *Reader) PrefixRange(prefix string) (uint32, uint32) {
 
 // ContentPostings returns the sorted docIDs containing content trigram tg.
 func (r *Reader) ContentPostings(tg Trigram) []uint32 {
-	return lookupPostings(r.contentTrigram, tg)
+	return decodePostings(lookupPostingsRaw(r.contentTrigram, tg))
+}
+
+// ContentPostingsLen returns the encoded byte length of tg's content posting list (0 if absent)
+// without decoding varints or touching posting payload pages.
+func (r *Reader) ContentPostingsLen(tg Trigram) uint32 {
+	return uint32(len(lookupPostingsRaw(r.contentTrigram, tg)))
 }
 
 // PathPostings returns the sorted docIDs whose path contains trigram tg.
 func (r *Reader) PathPostings(tg Trigram) []uint32 {
-	return lookupPostings(r.pathTrigram, tg)
+	return decodePostings(lookupPostingsRaw(r.pathTrigram, tg))
 }
 
-func lookupPostings(sec []byte, tg Trigram) []uint32 {
+func lookupPostingsRaw(sec []byte, tg Trigram) []byte {
 	if len(sec) < 4 {
 		return nil
 	}
@@ -307,7 +313,7 @@ func lookupPostings(sec []byte, tg Trigram) []uint32 {
 	if pOff > uint64(len(sec)) || uint64(pLen) > uint64(len(sec))-pOff {
 		return nil
 	}
-	return decodePostings(sec[pOff : pOff+uint64(pLen)])
+	return sec[pOff : pOff+uint64(pLen)]
 }
 
 func decodePostings(b []byte) []uint32 {

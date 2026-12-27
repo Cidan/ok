@@ -587,3 +587,104 @@ func TestV2OversizedBinaryAndV1Upgrade(t *testing.T) {
 		t.Fatalf("ListIndexedRepositories = %v, want [11 12]", repos)
 	}
 }
+
+func TestCandidateFrameVerificationAndOversizedLimitUpgrade(t *testing.T) {
+	ctx := context.Background()
+	store, blobs, cache := setupTestEnv(t)
+
+	scm1 := newFakeSCM(13, "verify-repo")
+	_, t1 := scm1.commit("c1", map[string][]byte{
+		"real/match.go":      []byte("func ProvisionHost() {}\n"),
+		"noise/scattered.md": []byte("provision onhold inhost host\n"),
+		"huge/beyond64m.txt": []byte("ascii header\n"),
+	}, true)
+	scm1.sizes[scm1.trees[t1]["huge/beyond64m.txt"]] = shard.MaxIndexedFileBytes + 4096
+
+	ix1 := NewIndexer(store, blobs, cache, scm1, nil)
+	if err := ix1.IndexAll(ctx); err != nil {
+		t.Fatalf("IndexAll(verify-repo): %v", err)
+	}
+	eng1 := NewEngine(store, cache, scm1)
+	cands, err := eng1.SearchCandidates(ctx, &searchpb.SearchCandidatesRequest{
+		RepositoryId: 13,
+		TreeId:       t1[:],
+		Query:        &searchpb.Query{Pattern: "ProvisionHost"},
+	})
+	if err != nil {
+		t.Fatalf("SearchCandidates: %v", err)
+	}
+	want := []string{"huge/beyond64m.txt", "real/match.go"}
+	if !reflect.DeepEqual(cands.GetPaths(), want) {
+		t.Fatalf("SearchCandidates = %v, want %v (scattered false positive dropped)", cands.GetPaths(), want)
+	}
+
+	scm2 := newFakeSCM(14, "limit-upgrade")
+	largeText := []byte("plain ascii content without the search token\n")
+	c2, t2 := scm2.commit("c1", map[string][]byte{
+		"real/match.go":      []byte("func ProvisionHost() {}\n"),
+		"big/twenty_meg.txt": largeText,
+	}, true)
+	bigID := scm2.trees[t2]["big/twenty_meg.txt"]
+
+	b := shard.NewBuilder()
+	b.Add(shard.InputDoc{
+		Path:     "real/match.go",
+		FileID:   scm2.trees[t2]["real/match.go"],
+		ByteSize: uint64(len(scm2.files[scm2.trees[t2]["real/match.go"]])),
+		Content:  scm2.files[scm2.trees[t2]["real/match.go"]],
+	})
+	b.Add(shard.InputDoc{
+		Path:     "big/twenty_meg.txt",
+		FileID:   bigID,
+		ByteSize: 20 << 20,
+		Flags:    shard.FlagOversized,
+	})
+	var v2Buf bytes.Buffer
+	oldID, oldSize, oldRaw, err := b.Build(&v2Buf)
+	if err != nil {
+		t.Fatalf("Build v2 fixture: %v", err)
+	}
+	if err := blobs.Put(ctx, ShardBlobKey(14, oldID), bytes.NewReader(v2Buf.Bytes()), oldSize); err != nil {
+		t.Fatalf("upload v2 fixture: %v", err)
+	}
+	if err := store.CommitGeneration(ctx, Generation{
+		RepositoryID: 14,
+		GenerationID: 1,
+		CommitID:     c2,
+		RootTreeID:   t2,
+		ShardIDs:     []encoding.ID{oldID},
+		DocCount:     2,
+		ShardBytes:   oldSize,
+		Checkpoint:   true,
+	}, []ShardMeta{{
+		RepositoryID: 14,
+		ShardID:      oldID,
+		Level:        0,
+		DocCount:     2,
+		ByteSize:     oldSize,
+		RawBytes:     oldRaw,
+	}}, nil); err != nil {
+		t.Fatalf("CommitGeneration: %v", err)
+	}
+
+	ix2 := NewIndexer(store, blobs, cache, scm2, nil)
+	if err := ix2.IndexAll(ctx); err != nil {
+		t.Fatalf("IndexAll(limit-upgrade): %v", err)
+	}
+	gen2, err := store.LatestGeneration(ctx, 14)
+	if err != nil || gen2 == nil || gen2.GenerationID != 2 {
+		t.Fatalf("expected selective upgrade to gen 2, got %+v err=%v", gen2, err)
+	}
+	eng2 := NewEngine(store, cache, scm2)
+	after, err := eng2.SearchCandidates(ctx, &searchpb.SearchCandidatesRequest{
+		RepositoryId: 14,
+		TreeId:       t2[:],
+		Query:        &searchpb.Query{Pattern: "ProvisionHost"},
+	})
+	if err != nil {
+		t.Fatalf("SearchCandidates(after): %v", err)
+	}
+	if !reflect.DeepEqual(after.GetPaths(), []string{"real/match.go"}) {
+		t.Fatalf("after selective upgrade = %v, want [real/match.go]", after.GetPaths())
+	}
+}

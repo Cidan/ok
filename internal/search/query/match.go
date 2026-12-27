@@ -13,7 +13,8 @@ import (
 
 // Matcher verifies candidate file contents line by line against a compiled query.
 type Matcher struct {
-	re *regexp.Regexp
+	re    *regexp.Regexp
+	bufRe *regexp.Regexp
 }
 
 // CompileMatcher compiles a searchpb.Query into a line Matcher.
@@ -51,7 +52,48 @@ func CompileMatcher(q *searchpb.Query) (*Matcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid pattern: %w", err)
 	}
-	return &Matcher{re: re}, nil
+	bufRe, err := regexp.Compile(`(?m)` + pat)
+	if err != nil {
+		return nil, fmt.Errorf("invalid multiline pattern: %w", err)
+	}
+	return &Matcher{re: re, bufRe: bufRe}, nil
+}
+
+// CompileCandidateVerifier compiles a zero-false-negative matcher used by SearchCandidates to drop
+// scattered-trigram false positives directly against embedded shard content frames. It relaxes
+// word/line boundaries and declines PCRE2 or end-of-line anchors so CLI callers (grep, rg) with
+// differing locale or CRLF rules never miss a match.
+func CompileCandidateVerifier(q *searchpb.Query) (*Matcher, bool) {
+	if q == nil || q.GetPattern() == "" {
+		return nil, false
+	}
+	if !q.GetLiteral() {
+		if q.GetSyntax() == searchpb.QuerySyntax_QUERY_SYNTAX_PCRE2 {
+			return nil, false
+		}
+		if strings.Contains(q.GetPattern(), "$") {
+			return nil, false
+		}
+	}
+	relaxed := &searchpb.Query{
+		Pattern:         q.GetPattern(),
+		Literal:         q.GetLiteral(),
+		CaseInsensitive: q.GetCaseInsensitive(),
+		Syntax:          q.GetSyntax(),
+	}
+	m, err := CompileMatcher(relaxed)
+	if err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+// MatchesBuffer reports whether any line of data matches the compiled query.
+func (m *Matcher) MatchesBuffer(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	return m.bufRe.Match(data)
 }
 
 // MatchBytes scans data line by line and returns matching lines (plus contextLines before and
@@ -68,8 +110,8 @@ func (m *Matcher) MatchBytes(data []byte, contextLines, maxMatches int, filesOnl
 		contextLines = 20
 	}
 
-	// Fast whole-buffer check before splitting lines.
-	if !m.re.Match(data) {
+	// Fast whole-buffer multiline check before splitting lines.
+	if !m.bufRe.Match(data) {
 		return nil, 0, false
 	}
 	if filesOnly {

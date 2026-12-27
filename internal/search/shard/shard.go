@@ -38,9 +38,9 @@ const (
 	Version = 2
 
 	// MaxIndexedFileBytes is the largest text file whose content is trigram-indexed and stored
-	// in shard content frames. Larger text files are marked FlagOversized | FlagUnindexed so
-	// queries always include them as candidates (zero false negatives).
-	MaxIndexedFileBytes = 16 << 20
+	// in shard content frames (64 MiB covers ok's 50 MiB tracked-file ceiling). Larger text
+	// files are marked FlagOversized | FlagUnindexed so queries always include them as candidates.
+	MaxIndexedFileBytes = 64 << 20
 
 	// TargetFrameBytes is the target uncompressed size of each zstd content frame.
 	TargetFrameBytes = 128 << 10
