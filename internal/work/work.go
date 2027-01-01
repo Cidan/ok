@@ -369,13 +369,19 @@ func (r *Runner) letGo(ctx context.Context, key int64) {
 	}
 }
 
+// heldClockSkew bounds how far past a mark's timestamp a delayed job waits before trusting the
+// active holder's Release to observe the mark in the database.
+const heldClockSkew = 10 * time.Second
+
 // held is what a job does with work another holds.
 func (r *Runner) held(ctx context.Context, jobs Jobs, l bus.Leased, key int64, mark time.Time, token string, p Peeked) {
 	_, under, ok := strings.Cut(p.Holder, jobHolder)
 	switch {
-	case ok && under != token && mark.IsZero():
-		// Its holder's release sees an immediate mark, and its own job brings the work back should
-		// it die.
+	case ok && under != token && (!p.Marked || mark.IsZero() || time.Since(mark) > heldClockSkew):
+		// Another job holds this key. Acknowledge if nothing is marked (such as an adopted
+		// lease-check job whose holder kept renewing), or if the mark is immediate or past due
+		// (the holder's Release sees it, and the holder's own job brings the work back should
+		// the holder die).
 		r.ack(ctx, l)
 	case ok && under != token:
 		// A mark due later cannot be left to the holder's release: if the mark is still in the
